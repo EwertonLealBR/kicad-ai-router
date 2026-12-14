@@ -554,6 +554,7 @@ class Pipeline:
         self.last_route = None
         self.deadline_hit = False  # #61: set once the shared deadline stops work
         self.nondeterministic = False  # #302: set when a child wall-clock timeout (not the run deadline) made an outcome host-timing-dependent
+        self._nondet_sources = []  # #317: the sources that set the flag, first-seen order (see _mark_nondeterministic)
         self.best_so_far_path = None  # #61: checkpoint output artifact (backend runs set this; None = hook off, e.g. local runs)
         self._best_state = {'key': None}  # #61: best run key checkpointed so far; run_auto shares this dict across its layer-law variant Pipelines
         src_copy = os.path.join(self.workdir, 'input.kicad_pcb')
@@ -679,6 +680,33 @@ class Pipeline:
         if self.deadline_passed():
             raise DeadlinePassed('deadline passed -- %s not started (#61)' % what)
 
+    def _mark_nondeterministic(self, source):
+        # #317: THE labelling channel for a wall-clock timeout or
+        # an OOM kill that decided an outcome. Every timeout
+        # handler in this pipeline routes through here (the
+        # worker and engine subprocess caps, the engine's own
+        # time_limited report, the 900 s gate DRC, the race
+        # watchdog, the finisher children's timeout_hit channel,
+        # and confirmed engine-leg OOM kills): the flag is set
+        # and the source is recorded in the ledger, so a labelled
+        # run says WHICH host-timing event decided it.
+        # deadline_hit is never touched -- it stays reserved for
+        # the run's own shared deadline (#302). Shell-built
+        # Pipelines (race children, tests) may lack the ledger /
+        # log wiring; the flag and the source list are the
+        # contract, the record is written when the wiring exists.
+        self.nondeterministic = True
+        sources = getattr(self, '_nondet_sources', None)
+        if sources is None:
+            sources = self._nondet_sources = []
+        if source not in sources:
+            sources.append(source)
+        if getattr(self, 'ledger', None) is not None and getattr(self, 'workdir', None):
+            self._record('nondeterministic', {'source': source, 'sources': list(sources)})
+        _log = getattr(self, 'log', None)
+        if callable(_log):
+            _log('run labelled non-deterministic: %s (#317)' % source)
+
     def _checkpoint(self, board, gate):
         # #61 checkpoint hook: whenever a gated board that IS the
         # run's current board beats the best-so-far run key, the
@@ -727,7 +755,16 @@ class Pipeline:
             timeout = min(timeout, max(_rem, 0.0) + 300)
         cmdline = [py, WORKER, cmd] + list(args) + ['--result', result_path]
         _oom_base = oom_probe.oom_kill_count()  # (#311): baseline for the SIGKILL naming below
-        p = subprocess.run(cmdline, capture_output=True, text=True, timeout=timeout, **child_registry.spawn_kwargs())  # v1.10.1 (#55): per-command -- engine commands pass 3900 so the worker outlives the engines' own 2400/3600 s timeouts
+        try:
+            p = subprocess.run(cmdline, capture_output=True, text=True, timeout=timeout, **child_registry.spawn_kwargs())  # v1.10.1 (#55): per-command -- engine commands pass 3900 so the worker outlives the engines' own 2400/3600 s timeouts
+        except subprocess.TimeoutExpired:
+            # #317: the worker's wall clock (1800 s default; the
+            # engine-carrying commands pass 3900) decided this
+            # outcome. Label before the expiry propagates --
+            # whichever stage catch absorbs it into a degraded
+            # run must not deliver that run unlabelled.
+            self._mark_nondeterministic('worker_timeout')
+            raise
         if os.path.exists(result_path):
             try:
                 with open(result_path) as f: return json.load(f)
@@ -814,11 +851,26 @@ class Pipeline:
         if _rem is not None:
             _timeout = min(_timeout, max(_rem, 0.0) + 300)
         _oom_base = oom_probe.oom_kill_count()  # (#311): baseline for engine_error SIGKILL wording below
-        with open(log_path, 'w') as lf:
-            p = subprocess.run(cmdline, stdout=lf, stderr=subprocess.STDOUT, timeout=_timeout, **child_registry.spawn_kwargs())
+        try:
+            with open(log_path, 'w') as lf:
+                p = subprocess.run(cmdline, stdout=lf, stderr=subprocess.STDOUT, timeout=_timeout, **child_registry.spawn_kwargs())
+        except subprocess.TimeoutExpired:
+            # #317: our own wall clock, not the engine, ended
+            # this pass -- label before the expiry propagates
+            # (the orchestrator absorbs a failed pass into a
+            # best-so-far run; that run is host-timing-dependent).
+            self._mark_nondeterministic('engine_pass_timeout')
+            raise
         if not os.path.exists(outp):
             _err = engine_run.engine_error(p.returncode, None, oom_baseline=_oom_base)
             if _err:
+                if p.returncode == -9 and oom_probe.oom_confirmed(_oom_base):
+                    # #317 (issue #317, comment 7431283258): a
+                    # CONFIRMED OOM kill of the engine leg labels
+                    # the run before the error propagates -- a
+                    # runner that absorbs it into a degraded
+                    # 'done' must not deliver that done unlabelled.
+                    self._mark_nondeterministic('engine_oom')
                 _tail = ''
                 try: _tail = open(log_path).read().strip().splitlines()[-1][:200]
                 except Exception: pass
@@ -868,10 +920,18 @@ class Pipeline:
         # be delivered by the orchestrator's best-is-None path.
         _err = engine_run.engine_error(p.returncode, rj, oom_baseline=_oom_base)
         if _err:
+            if (p.returncode == -9 or rj.get('exit_code') == -9) and oom_probe.oom_confirmed(_oom_base):
+                self._mark_nondeterministic('engine_oom')  # #317: confirmed OOM kill of the engine leg (comment 7431283258)
             _tail = ''
             try: _tail = text.strip().splitlines()[-1][:200]
             except Exception: pass
             raise PipelineError('%s: %s (see %s)' % (_err, _tail, log_path))
+        if rj.get('time_limited') or rj.get('stopped_by') == 'time':
+            # #317: the engine's own report says a clock bound,
+            # not the work budget, ended this pass -- the outcome
+            # is host-timing-dependent even though the pass
+            # completed and its board stands.
+            self._mark_nondeterministic('engine_time_limited')
         self.last_stuck = stuck
         self.last_stuck_board = outp  # v1.10.1 (#48): the stuck report describes the route OUTPUT; v1.9.6 tagged the pre-route board, so valid corridors were discarded and a restored earlier board could receive a newer pass's corridor
         if stuck['unrouted']:
@@ -1258,6 +1318,7 @@ class Pipeline:
         handles = [self._spawn_leg(start_index + j, eng) for j, eng in enumerate(heat)]
         outcomes = [None] * len(heat)
         deadline = time.time() + self._leg_watchdog_s()
+        _wd_marked = False  # #317: the watchdog labels the run once per heat
         try:
             pending = set(range(len(heat)))
             while pending:
@@ -1295,6 +1356,12 @@ class Pipeline:
                                                'detail': 'deadline',
                                                'interrupted': True}
                             else:
+                                if not _wd_marked:
+                                    # #317: the race watchdog, not
+                                    # a leg result, decided this
+                                    # leg's outcome -- label the run.
+                                    self._mark_nondeterministic('race_watchdog')
+                                    _wd_marked = True
                                 outcomes[j] = {'engine': heat[j], 'status': 'failed',
                                                'error': 'leg watchdog: no result within %d s' % self._leg_watchdog_s()}
                     pending.clear()
@@ -1359,6 +1426,13 @@ class Pipeline:
                 with open(rp) as f:
                     oc = json.load(f)
                 oc['engine'] = h['engine']
+                if oc.get('nondeterministic'):
+                    # #317: the leg child labelled its own run (a
+                    # timeout or a confirmed OOM kill inside the
+                    # leg); the label belongs to this run too,
+                    # with the child's sources.
+                    for _src in (oc.get('nondet_sources') or []):
+                        self._mark_nondeterministic(_src)
                 return oc
             except Exception:
                 pass  # mid-replace; read again on the next poll
@@ -1427,8 +1501,15 @@ class Pipeline:
             _vtimeout = min(_vtimeout, max(_rem, 0.0) + 300)
         log_path = outp + '.tm.log'
         _oom_base = oom_probe.oom_kill_count()  # (#311): baseline for engine_error SIGKILL wording below
-        with open(log_path, 'w') as lf:
-            _rc = subprocess.run(cmdline, stdout=lf, stderr=subprocess.STDOUT, timeout=_vtimeout, **child_registry.spawn_kwargs()).returncode
+        try:
+            with open(log_path, 'w') as lf:
+                _rc = subprocess.run(cmdline, stdout=lf, stderr=subprocess.STDOUT, timeout=_vtimeout, **child_registry.spawn_kwargs()).returncode
+        except subprocess.TimeoutExpired:
+            # #317: our own wall clock ended this variant leg --
+            # label before the expiry propagates (in a race the
+            # mark rides the leg outcome back to the parent).
+            self._mark_nondeterministic('engine_variant_timeout')
+            raise
         if _rc not in (0, 3):
             self.log('TraceMaker variant %s exited with code %d (log: %s)' % (eng, _rc, log_path))  # v1.9.6 (#40); #188: rc 3 is a normal partial result, not an error
         if not os.path.exists(outp):
@@ -1439,6 +1520,8 @@ class Pipeline:
             # Reproducible run until #184).
             _err = engine_run.engine_error(_rc, None, oom_baseline=_oom_base)
             if _err:
+                if _rc == -9 and oom_probe.oom_confirmed(_oom_base):
+                    self._mark_nondeterministic('engine_oom')  # #317: confirmed OOM kill of the engine leg (comment 7431283258)
                 _tail = ''
                 try: _tail = open(log_path).read().strip().splitlines()[-1][:200]
                 except Exception: pass
@@ -1462,10 +1545,14 @@ class Pipeline:
         # per-leg catch logs it with the engine's message.
         _err = engine_run.engine_error(_rc, _rj, oom_baseline=_oom_base)
         if _err:
+            if (_rc == -9 or _rj.get('exit_code') == -9) and oom_probe.oom_confirmed(_oom_base):
+                self._mark_nondeterministic('engine_oom')  # #317: confirmed OOM kill of the engine leg (comment 7431283258)
             _tail = ''
             try: _tail = open(log_path).read().strip().splitlines()[-1][:200]
             except Exception: pass
             raise PipelineError('%s: %s (see %s)' % (_err, _tail, log_path))
+        if _rj.get('time_limited') or _rj.get('stopped_by') == 'time':
+            self._mark_nondeterministic('engine_time_limited')  # #317: the engine reports a clock bound ended this leg
         _rec = {'engine': eng, 'board': outp,
                 'exit_code': _rj.get('exit_code', _rc),
                 'stopped_by': _rj.get('stopped_by'),
@@ -1514,11 +1601,20 @@ class Pipeline:
                     else:
                         signal.append({'nets': nets, 'text': ' '.join(str(it.get('description', '')) for it in items)[:200]})
                 return len(viols), len(uncs), classes, pour, signal
+        except subprocess.TimeoutExpired:
+            # #317: the gate's 900 s wall clock bound this
+            # measure. The text fallback below still runs, but
+            # the verdict is host-timing-dependent either way.
+            self._mark_nondeterministic('gate_drc_timeout')
         except Exception:
             pass
         tp = os.path.join(self.workdir, 'gate-%03d.drc.txt' % seq)
-        p = subprocess.run([self.cfg.get('kicad_cli', 'kicad-cli'), 'pcb', 'drc', '--refill-zones',
-                            '--output', tp, board], capture_output=True, text=True, timeout=900, **child_registry.spawn_kwargs())
+        try:
+            p = subprocess.run([self.cfg.get('kicad_cli', 'kicad-cli'), 'pcb', 'drc', '--refill-zones',
+                                '--output', tp, board], capture_output=True, text=True, timeout=900, **child_registry.spawn_kwargs())
+        except subprocess.TimeoutExpired:
+            self._mark_nondeterministic('gate_drc_timeout')  # #317
+            raise
         if p.returncode != 0 or not os.path.exists(tp):
             if p.returncode == -9:  # -SIGKILL ('signal' is a local list in this method)
                 # (#311): the gate's kicad-cli died by SIGKILL;
@@ -1869,8 +1965,12 @@ class Pipeline:
         # can). Fault point = mean of the items' positions.
         self._gseq += 1
         jp = os.path.join(self.workdir, 'fix-%03d.drc.json' % self._gseq)
-        p = subprocess.run([self.cfg.get('kicad_cli', 'kicad-cli'), 'pcb', 'drc', '--refill-zones',
-                            '--format', 'json', '--output', jp, board], capture_output=True, text=True, timeout=900, **child_registry.spawn_kwargs())
+        try:
+            p = subprocess.run([self.cfg.get('kicad_cli', 'kicad-cli'), 'pcb', 'drc', '--refill-zones',
+                                '--format', 'json', '--output', jp, board], capture_output=True, text=True, timeout=900, **child_registry.spawn_kwargs())
+        except subprocess.TimeoutExpired:
+            self._mark_nondeterministic('gate_drc_timeout')  # #317
+            raise
         if p.returncode != 0 or not os.path.exists(jp):
             raise PipelineError('kicad-cli DRC (fault items) failed (rc=%s) on %s: %s' % (p.returncode, os.path.basename(board), (p.stderr or '')[-300:]))
         doc = json.load(open(jp))
@@ -1943,7 +2043,7 @@ class Pipeline:
             # means the run's own deadline expired and gates Variant
             # A escalation (orchestrator #241); a child timeout must
             # not.
-            self.nondeterministic = True
+            self._mark_nondeterministic(','.join(r.get('timeout_children') or ['fix_census']))
             self.log('fix_violations: subprocess timeout (%s) in a deterministic run -- run labelled non-deterministic (#307)' % ','.join(r.get('timeout_children') or ['fix_census']))
         if r.get('fixed') and os.path.exists(outp):
             prev = self.current; self.current = outp
@@ -2021,6 +2121,13 @@ class Pipeline:
         try:
             with open(log_path, 'w') as lf:
                 _rc = subprocess.run(cmdline, stdout=lf, stderr=subprocess.STDOUT, timeout=engine_run.scaled_timeout(1900, self.cfg.get('work', 40000000)), **child_registry.spawn_kwargs()).returncode  # v1.12.2 (#176)
+        except subprocess.TimeoutExpired as e:
+            # #317: the reroute's own wall clock decided this
+            # attempt; it records as an error and the run moves
+            # on -- previously unlabelled.
+            self._mark_nondeterministic('engine_reroute_timeout')
+            self._record('reroute_window', {'net': net, 'status': 'error', 'detail': str(e)[:200]})
+            return {'status': 'error', 'net': net}
         except Exception as e:
             self._record('reroute_window', {'net': net, 'status': 'error', 'detail': str(e)[:200]})
             return {'status': 'error', 'net': net}
@@ -2035,6 +2142,8 @@ class Pipeline:
         except Exception: pass
         _err = engine_run.engine_error(_rc, _rwj, oom_baseline=_oom_base)
         if _err:
+            if (_rc == -9 or _rwj.get('exit_code') == -9) and oom_probe.oom_confirmed(_oom_base):
+                self._mark_nondeterministic('engine_oom')  # #317: confirmed OOM kill of the engine leg (comment 7431283258)
             _tail = ''
             try: _tail = open(log_path).read().strip().splitlines()[-1][:200]
             except Exception: pass
@@ -2094,7 +2203,7 @@ class Pipeline:
             # deadline_hit -- deadline_hit means the run's own
             # deadline expired and gates Variant A escalation
             # (orchestrator #241); a child timeout must not.
-            self.nondeterministic = True
+            self._mark_nondeterministic(','.join(r.get('timeout_children') or ['finish_attempt']))
             self.log('finish_leg %s: subprocess timeout (%s) in a deterministic run -- run labelled non-deterministic (#269)' % (net, ','.join(r.get('timeout_children') or ['finisher child'])))
         if r.get('status') in ('routed', 'already_connected') and os.path.exists(outp):
             prev = self.current
@@ -2125,7 +2234,7 @@ class Pipeline:
             # timeout, so this outcome depended on host timing --
             # label the run non-deterministic (#302 flag split:
             # nondeterministic, not deadline_hit).
-            self.nondeterministic = True
+            self._mark_nondeterministic(','.join(r.get('timeout_children') or ['long_attempt']))
             self.log('long_finish %s: subprocess timeout (%s) in a deterministic run -- run labelled non-deterministic (#293)' % (net, ','.join(r.get('timeout_children') or ['long_attempt'])))
         if r.get('status') in ('routed', 'already_connected') and os.path.exists(outp):
             prev = self.current
@@ -2159,7 +2268,7 @@ class Pipeline:
             # 600 s wall-clock timeout, so this outcome depended
             # on host timing -- label the run non-deterministic
             # (#302 flag split: nondeterministic, not deadline_hit).
-            self.nondeterministic = True
+            self._mark_nondeterministic(','.join(r.get('timeout_children') or ['finish_attempt']))
             self.log('ilp_repair %s: subprocess timeout (%s) in a deterministic run -- run labelled non-deterministic (#269)' % (','.join(nets), ','.join(r.get('timeout_children') or ['finish_attempt'])))
         if r.get('routed') and os.path.exists(outp):
             prev = self.current
@@ -2202,7 +2311,7 @@ class Pipeline:
                     # outcome depended on host timing -- label the
                     # run non-deterministic (#302 flag split:
                     # nondeterministic, not deadline_hit).
-                    self.nondeterministic = True
+                    self._mark_nondeterministic(','.join(r.get('timeout_children') or ['heal_attempt']))
                     self.log('heal[%s]: subprocess timeout (%s) in a deterministic run -- run labelled non-deterministic (#294)' % (net, ','.join(r.get('timeout_children') or ['heal_attempt'])))
             agg['per_net'][net or '*'] = r.get('status')
             if r.get('bridges') and os.path.exists(outp):
