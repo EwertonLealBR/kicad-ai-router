@@ -955,6 +955,7 @@ class Pipeline:
         self.last_route['stopped_by'] = rj.get('stopped_by')
         self.last_route['route_open_only'] = bool(rj.get('route_open_only'))
         self.last_route['open_at_start'] = rj.get('open_at_start')
+        self.last_route['exit_reason'] = rj.get('exit_reason')  # Phase 1 item 3 Step 2: the engine's own reason the pass ended ('complete', 'open_connections', 'unconnected_after_refill', ...). The phase-4-end engine emits it; the phase-2-end engine does not -- None records absent, never an invented value
         if rj.get('stopped_by'):
             self.log('Pass %d: engine stopped: %s' % (self.pass_no, engine_run.stopped_by_text(rj.get('stopped_by'))))
         for _line in engine_run.why_open_lines(rj):
@@ -1119,6 +1120,7 @@ class Pipeline:
                 for _k in ('stopped_by', 'time_limited', 'rounds'):
                     if _rt.get(_k) is not None:
                         e[_k] = _rt[_k]
+                e['exit_reason'] = _rt.get('exit_reason')  # Phase 1 item 3 Step 2: every finished leg records the engine's exit_reason in the ledger (None = that engine emitted none) -- unlike the keys above it is recorded even when absent, so a missing reason is distinguishable from a leg that never ran
             elif oc['status'] == 'failed':
                 e['error'] = oc.get('error')
             elif oc['status'] == 'no_board':
@@ -1558,7 +1560,8 @@ class Pipeline:
                 'stopped_by': _rj.get('stopped_by'),
                 'time_limited': _rj.get('time_limited'),
                 'route_open_only': bool(_rj.get('route_open_only')),
-                'open_at_start': _rj.get('open_at_start')}
+                'open_at_start': _rj.get('open_at_start'),
+                'exit_reason': _rj.get('exit_reason')}  # Phase 1 item 3 Step 2: as in tool_route -- None records absent
         if eng == 'tm_relax':
             # #52: record the round budget this leg ran under;
             # seconds + time_limited ride alongside, so the
@@ -2148,7 +2151,7 @@ class Pipeline:
             try: _tail = open(log_path).read().strip().splitlines()[-1][:200]
             except Exception: pass
             self.log('reroute_window %s: %s: %s (see %s)' % (net, _err, _tail, log_path))
-            self._record('reroute_window', {'net': net, 'status': 'engine_failed', 'detail': _err})
+            self._record('reroute_window', {'net': net, 'status': 'engine_failed', 'detail': _err, 'exit_reason': _rwj.get('exit_reason')})  # Phase 1 item 3 Step 2: the reroute leg's exit_reason rides its records too
             return {'status': 'engine_failed', 'net': net}
         try: self._worker('refill', '--board', outp, '--out', outp)
         except Exception: pass
@@ -2178,7 +2181,7 @@ class Pipeline:
         else:
             self.last_gate = before
             st = 'reverted'
-        self._record('reroute_window', {'net': net, 'status': st, 'key_before': kb, 'key_after': ka, 'window': res.get('window'), 'accept': str(self.cfg.get('reroute_accept', _CFG_DEFAULTS.get('reroute_accept', 'connectivity')))})
+        self._record('reroute_window', {'net': net, 'status': st, 'key_before': kb, 'key_after': ka, 'window': res.get('window'), 'exit_reason': _rwj.get('exit_reason'), 'accept': str(self.cfg.get('reroute_accept', _CFG_DEFAULTS.get('reroute_accept', 'connectivity')))})
         self.log('reroute_window %s: %s (key %s -> %s)' % (net, st, kb, ka))
         return {'status': st, 'net': net, 'gate': after}
 

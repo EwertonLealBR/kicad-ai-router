@@ -321,8 +321,16 @@ class RouterDialog(wx.Dialog):
         self.det_ctrl.SetToolTip(self._det_tip)
         self.det_ctrl.Bind(wx.EVT_CHECKBOX, self._on_settings_changed)
         box.Add(self.det_ctrl, 0, wx.LEFT | wx.BOTTOM, 4)
+        self.rip_walls_ctrl = wx.CheckBox(panel, label='Rip walls (experimental, opt-in) — let the engine free pins its own copper walls in')
+        self.rip_walls_ctrl.SetToolTip('Engine --finish-rip-walls: with the engine finish ladder, after the rungs, pins the best board walls in with its own routed copper are freed by ripping the wall the proof names; the opened connections are routed again and a round is kept only when open + walled improves. Experimental and unmeasured in the shipped benchmarks — off by default.')
+        self.rip_walls_ctrl.Bind(wx.EVT_CHECKBOX, self._on_settings_changed)
+        box.Add(self.rip_walls_ctrl, 0, wx.LEFT | wx.TOP, 4)
+        self.pair_neg_ctrl = wx.CheckBox(panel, label='Pair negotiation (experimental, opt-in) — coupled pairs may displace routed connections')
+        self.pair_neg_ctrl.SetToolTip('Engine --pair-negotiate: when a coupled pair finds no coupled path, it tries once more letting the pair displace routed connections, kept only if every displaced connection routes again. Experimental and unmeasured in the shipped benchmarks — off by default.')
+        self.pair_neg_ctrl.Bind(wx.EVT_CHECKBOX, self._on_settings_changed)
+        box.Add(self.pair_neg_ctrl, 0, wx.LEFT | wx.BOTTOM, 4)
         self._config_controls += [self.mode_auto_rb, self.mode_llm_rb, self.passes_ctrl, self.strip_ctrl,
-                                  self.finish_ctrl, self.det_ctrl]
+                                  self.finish_ctrl, self.det_ctrl, self.rip_walls_ctrl, self.pair_neg_ctrl]
         return box
 
     # ---------------------------------------------------------- Layers group
@@ -520,6 +528,8 @@ class RouterDialog(wx.Dialog):
         self.strip_ctrl.SetValue(bool(cfg.get('strip_existing', True)))
         self.finish_ctrl.SetValue(bool(cfg.get('route_open_only', False)))
         self.det_ctrl.SetValue(bool(cfg.get('deterministic', False)))
+        self.rip_walls_ctrl.SetValue(bool(cfg.get('finish_rip_walls', False)))
+        self.pair_neg_ctrl.SetValue(bool(cfg.get('pair_negotiate', False)))
         self._apply_finish_state()
         self._apply_det_state()
         if cfg.get('use_backend'):
@@ -987,6 +997,8 @@ class RouterDialog(wx.Dialog):
         cfg['strip_existing'] = self.strip_ctrl.GetValue()
         cfg['route_open_only'] = self.finish_ctrl.GetValue()
         cfg['deterministic'] = self.det_ctrl.GetValue()
+        cfg['finish_rip_walls'] = self.rip_walls_ctrl.GetValue()
+        cfg['pair_negotiate'] = self.pair_neg_ctrl.GetValue()
         cfg['use_backend'] = self.run_backend_rb.GetValue()
         cfg['backend_url'] = self.backend_url_ctrl.GetValue().strip()
         cfg['backend_token'] = self.backend_tok_ctrl.GetValue()

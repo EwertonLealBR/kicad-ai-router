@@ -154,7 +154,8 @@ def default_config():
             'llm': {'endpoint': 'http://127.0.0.1:8080/v1', 'model': 'local-model', 'api_key': ''},
             'routing': {'mode': 'auto', 'max_passes': 4, 'work': 40000000,
                         'no_tracks_on': 'In1.Cu', 'strip_existing': True,
-                        'time_limit_s': 0},  # #61: best-so-far deadline for a run, seconds; 0 = no limit
+                        'time_limit_s': 0,  # #61: best-so-far deadline for a run, seconds; 0 = no limit
+                        'finish_rip_walls': False, 'pair_negotiate': False},  # Phase 1 item 3 Step 2: the opt-in engine flags, off by default (see ai_router/config.py)
             'max_concurrent_jobs': 1,
             'max_queued_per_worker': 32,  # (#313): pending-queue cap per worker (see _pending_cap)
             'selftest_tolerance': {'unconnected': 2, 'split_nets': 0},
@@ -860,7 +861,7 @@ def _validate_config_update(upd):
         if 'max_passes' in rt and not (_is_int(rt['max_passes']) and 1 <= rt['max_passes'] <= 8): return ('routing.max_passes', 'routing.max_passes must be an integer 1..8')
         if 'work' in rt and not (_is_int(rt['work']) and rt['work'] > 0): return ('routing.work', 'routing.work must be a positive integer')
         if 'time_limit_s' in rt and not (_is_int(rt['time_limit_s']) and rt['time_limit_s'] >= 0): return ('routing.time_limit_s', 'routing.time_limit_s must be an integer >= 0')
-        for name in ('strip_existing', 'deterministic', 'route_open_only'):
+        for name in ('strip_existing', 'deterministic', 'route_open_only', 'finish_rip_walls', 'pair_negotiate'):
             if name in rt and not isinstance(rt[name], bool): return ('routing.' + name, 'routing.%s must be a boolean' % name)
         if 'no_tracks_on' in rt and not isinstance(rt['no_tracks_on'], str): return ('routing.no_tracks_on', 'routing.no_tracks_on must be a string')
         if 'layer_cost' in rt and not _layer_cost_spec_ok(rt['layer_cost']): return ('routing.layer_cost', 'routing.layer_cost is not a valid LAYER=FACTOR spec')
@@ -1599,7 +1600,7 @@ class Handler(BaseHTTPRequestHandler):
                     if llm.get('api_key'): cfg['llm']['api_key'] = llm['api_key']
                     if llm.get('clear_api_key'): cfg['llm']['api_key'] = ''
                     rt = upd.get('routing') or {}
-                    for k in ('mode', 'max_passes', 'work', 'no_tracks_on', 'layer_cost', 'strip_existing', 'engine_portfolio', 'layer_law_policy', 'reroute_window_cap', 'reroute_accept', 'reroute_margin', 'pass_advice', 'advice_regions', 'first_nets_policy', 'finish_signal_cap', 'finish_pour_cap', 'long_finish_cap', 'ilp_repair_cap', 'attempt_select', 'deterministic', 'route_open_only', 'time_limit_s'):  # v1.9.6 (#40): Phase 1 keys were silently dropped; v1.12.2 (#171): the Phase 2 run actions
+                    for k in ('mode', 'max_passes', 'work', 'no_tracks_on', 'layer_cost', 'strip_existing', 'engine_portfolio', 'layer_law_policy', 'reroute_window_cap', 'reroute_accept', 'reroute_margin', 'pass_advice', 'advice_regions', 'first_nets_policy', 'finish_signal_cap', 'finish_pour_cap', 'long_finish_cap', 'ilp_repair_cap', 'attempt_select', 'deterministic', 'route_open_only', 'finish_rip_walls', 'pair_negotiate', 'time_limit_s'):  # v1.9.6 (#40): Phase 1 keys were silently dropped; v1.12.2 (#171): the Phase 2 run actions
                         if k in rt: cfg['routing'][k] = rt[k]
                     if 'allowed_hosts' in upd: cfg['allowed_hosts'] = upd['allowed_hosts']
                     if 'retention' in upd: cfg['retention'] = upd['retention']

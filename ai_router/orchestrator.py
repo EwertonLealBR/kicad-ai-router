@@ -267,7 +267,7 @@ def _route_info(pipe):
     # carried into the run result (the backend writes it into the
     # job status; the dialog result keeps it too).
     lr = getattr(pipe, 'last_route', None) or {}
-    return {k: lr.get(k) for k in ('exit_code', 'stopped_by', 'route_open_only', 'open_at_start')}
+    return {k: lr.get(k) for k in ('exit_code', 'stopped_by', 'route_open_only', 'open_at_start', 'exit_reason')}  # exit_reason: Phase 1 item 3 Step 2 (None when the engine emitted none)
 
 
 def run_llm(cfg, pipe, log):

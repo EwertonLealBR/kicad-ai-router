@@ -347,6 +347,10 @@ SPDX-License-Identifier: GPL-3.0-or-later
               <label class="form-check-label" for="rt_det">Reproducible run (deterministic engine, bounded by the work budget)</label></div>
             <div class="form-check"><input class="form-check-input" type="checkbox" id="rt_roo" x-model="form.roo" @change="applyRooState()" :disabled="!can('operator')">
               <label class="form-check-label" for="rt_roo">Finish this board (keep existing copper — never strips)</label></div>
+            <div class="form-check mb-2"><input class="form-check-input" type="checkbox" id="rt_frw" x-model="form.frw" :disabled="!can('operator')">
+              <label class="form-check-label" for="rt_frw">Rip walls (experimental, opt-in) — with the engine finish ladder, free pins the best board walls in with its own copper; off by default</label></div>
+            <div class="form-check"><input class="form-check-input" type="checkbox" id="rt_pn" x-model="form.pn" :disabled="!can('operator')">
+              <label class="form-check-label" for="rt_pn">Pair negotiation (experimental, opt-in) — a coupled pair with no coupled path may displace routed connections, kept only if they all route again; off by default</label></div>
           </div></div>
           <div class="card mb-3"><div class="card-body">
             <h3 class="h6 card-title">Advanced routing keys</h3>

@@ -91,6 +91,14 @@ def route_flags(cfg, work, time_s=3600, open_only=True, relax=False):
         flags.append('--deterministic')
     else:
         flags += ['--time', str(time_s)]
+    # Phase 1 item 3 Step 2: the two opt-in engine behaviours.
+    # Off (the shipped default) the flags are absent from the
+    # line entirely, so a default config's command line -- and
+    # the board it produces -- is unchanged.
+    if cfg.get('finish_rip_walls'):
+        flags.append('--finish-rip-walls')
+    if cfg.get('pair_negotiate'):
+        flags.append('--pair-negotiate')
     return flags
 
 

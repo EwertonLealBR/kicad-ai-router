@@ -52,6 +52,8 @@ DEFAULTS = {
     'strip_existing': True,
     'deterministic': False,  # v1.12.2 (#171): Reproducible run -- engine --deterministic, bounded by the work budget alone (no --time is passed)
     'route_open_only': False,  # v1.12.2 (#171): Finish this board -- engine --route-open-only; forces strip_existing off (the existing copper is the point)
+    'finish_rip_walls': False,  # Phase 1 item 3 Step 2: opt-in engine --finish-rip-walls -- with the engine's --finish ladder, after the rungs, free pins the best board walls in with its own routed copper (rip the wall the proof names, route the opened connections again, keep only when open + walled improves). Experimental; off by default; unmeasured in the shipped benchmarks
+    'pair_negotiate': False,  # Phase 1 item 3 Step 2: opt-in engine --pair-negotiate -- a coupled pair that finds no coupled path tries once more letting the pair displace routed connections, kept only if every displaced connection routes again. Experimental; off by default; unmeasured in the shipped benchmarks
     'max_tool_calls': 48,
     'request_timeout_s': 600,
     'use_backend': False,
