@@ -87,6 +87,12 @@ def main():
         except Exception:
             pass
     oc = pipe._run_leg(job['engine'])
+    if getattr(pipe, 'nondeterministic', False):
+        # #317: a timeout or a confirmed OOM kill inside this leg
+        # labelled the child's run; carry the label and its
+        # sources back so the parent labels the run it delivers.
+        oc['nondeterministic'] = True
+        oc['nondet_sources'] = list(getattr(pipe, '_nondet_sources', []) or [])
     tmp = os.path.join(wd, 'leg-result.json.tmp')
     with open(tmp, 'w') as f:
         json.dump(oc, f, default=str)
