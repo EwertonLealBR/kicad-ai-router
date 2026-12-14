@@ -116,20 +116,20 @@ def _case_main(case):
     real_census = w._drc_fault_census
 
     if case == 'a':
-        def stub(board_file, kicad_cli):
+        def stub(board_file, kicad_cli, timeout=900):
             if 'fault-002' in os.path.basename(board_file):
                 raise RuntimeError('stubbed census failure (fault 2)')
-            return real_census(board_file, kicad_cli)
+            return real_census(board_file, kicad_cli, timeout)
     elif case == 'b':
-        def stub(board_file, kicad_cli):
+        def stub(board_file, kicad_cli, timeout=900):
             if 'fault-001' in os.path.basename(board_file):
                 raise subprocess.TimeoutExpired('kicad-cli', 900)
-            return real_census(board_file, kicad_cli)
+            return real_census(board_file, kicad_cli, timeout)
     else:
-        def stub(board_file, kicad_cli):
+        def stub(board_file, kicad_cli, timeout=900):
             if 'fault-001-after' in os.path.basename(board_file):
                 raise RuntimeError('stubbed after-census failure (fault 1)')
-            return real_census(board_file, kicad_cli)
+            return real_census(board_file, kicad_cli, timeout)
     w._drc_fault_census = stub
     p_out = os.path.join(tmp, 'out.kicad_pcb')
     r = w.cmd_fix_violations(p_in, p_out, faults)

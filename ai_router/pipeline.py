@@ -1919,9 +1919,21 @@ class Pipeline:
         fp = os.path.join(self.workdir, 'fix-faults.json')
         json.dump(added, open(fp, 'w'))
         outp = self._out('fixed')
+        # #316: the stage gets a time budget inside the timeout
+        # _worker will enforce for this call (1800 s, or the run
+        # deadline + its grace when that is sooner). The reserve
+        # covers the worker's final refill + SaveBoard + result
+        # write, so a stage that would have been killed at the
+        # timeout -- discarding every verified fix, unlabelled --
+        # instead stops between faults and saves what stands.
+        _rem = self._deadline_remaining()
+        _wt = 1800 if _rem is None else min(1800, max(_rem, 0.0) + 300)
         r = self._worker('fix_violations', '--board', self.current, '--out', outp, '--faults', fp,
                          '--kicad-cli', self.cfg.get('kicad_cli', 'kicad-cli'),  # #165: the per-fault recount uses the same DRC binary as the gate
+                         '--budget', str(max(1.0, _wt - 120)),  # #316: the stage budget inside the worker timeout
                          *self._leg_ban_args(), *self._leg_layer_args(), *self._leg_skeleton_args())
+        if r.get('budget_exhausted'):
+            self.log('fix_violations: stage budget exhausted -- remaining faults not attempted, standing fixes kept (#316)')
         if r.get('timeout_hit') and self.cfg.get('deterministic'):
             # #307 through the #269 channel: the worker's per-fault
             # DRC census child hit its wall-clock timeout, so this
@@ -1946,6 +1958,14 @@ class Pipeline:
             if not ok:
                 self.current = prev; self.last_gate = before
                 r = dict(r); r['status'] = 'reverted'
+                if r.get('fault_outcomes'):
+                    # #316 (review F14): the delivered board does not
+                    # contain these fixes, so the per-fault outcomes
+                    # must not keep claiming them. The attempts keep
+                    # their worker-side record (each fix did stand at
+                    # its per-fault census); the headline outcome is
+                    # the delivered truth.
+                    r['fault_outcomes'] = [dict(o, outcome='reverted') if o.get('outcome') == 'fixed' else o for o in r['fault_outcomes']]
                 self.log('fix_violations reverted: faults %d -> %d, unconnected %s -> %s' % (
                     fault_count(before), fault_count(after), before.get('unconnected_total'), after.get('unconnected_total')))
             else:

@@ -852,36 +852,49 @@ FAULT_CLASSES = ('shorting_items', 'clearance', 'items_not_allowed',
                  'drill_out_of_range', 'track_width', 'solder_mask_bridge',
                  'track_dangling', 'via_dangling', 'copper_sliver')
 
-def _drc_fault_census(board_file, kicad_cli):
+def _drc_fault_census(board_file, kicad_cli, timeout=900):
     # (#165): the stage's own fault detection, run per fault attempt
     # so a fix is only allowed to stand when the recount does not
     # regress. Same detector and classes as the pipeline's
     # _drc_fault_items (kicad-cli DRC on the refilled board, item-
-    # level FAULT_CLASSES violations): returns the whole-board count.
+    # level FAULT_CLASSES violations).
+    # #316: the SAME census JSON also carries the connectivity the
+    # pipeline's aggregate gate checks -- the unconnected_items
+    # total and its all-Zone subset (pour splits), classified the
+    # way pipeline._drc_measure classifies them -- so a fix that
+    # cuts another net's pour neck is caught per fault from this
+    # one run instead of sinking the whole stage at the gate.
+    # Returns {'faults': n, 'unconnected': u, 'pour_unconnected': p}.
     import subprocess
     jp = board_file + '.drc.json'
     p = subprocess.run([kicad_cli, 'pcb', 'drc', '--refill-zones',
                         '--format', 'json', '--output', jp, board_file],
-                       capture_output=True, text=True, timeout=900, **_spawn_kwargs())
+                       capture_output=True, text=True, timeout=timeout, **_spawn_kwargs())
     if p.returncode != 0 or not os.path.exists(jp):
         raise RuntimeError('kicad-cli DRC (fault census) failed (rc=%s) on %s: %s' % (p.returncode, os.path.basename(board_file), (p.stderr or '')[-300:]))
     doc = json.load(open(jp))
     n = 0
     for v in doc.get('violations') or []:
         if (v.get('type') or '') in FAULT_CLASSES and (v.get('items') or []): n += 1
-    return n
+    uncs = doc.get('unconnected_items') or []
+    pour = 0
+    for u in uncs:
+        items = u.get('items') or []
+        if items and all(str(it.get('description', '')).split(' ', 1)[0] == 'Zone' for it in items): pour += 1
+    return {'faults': n, 'unconnected': len(uncs), 'pour_unconnected': pour}
 
-def _census_count(board_file, kicad_cli):
+def _census_count(board_file, kicad_cli, timeout=900):
     # (#307): the census as a value, not an exception: returns
-    # (count, None, False) on success, or (None, reason, timed_out)
+    # (census, None, False) on success, or (None, reason, timed_out)
     # when the census itself failed -- a non-zero kicad-cli exit or
     # missing/malformed report (RuntimeError / ValueError out of
-    # _drc_fault_census), or its 900 s wall clock (TimeoutExpired).
+    # _drc_fault_census), or its wall clock (TimeoutExpired; 900 s
+    # by default, the stage budget when #316's budget is running).
     # The caller fails only the fault being verified, never the
     # whole stage.
     import subprocess
     try:
-        return _drc_fault_census(board_file, kicad_cli), None, False
+        return _drc_fault_census(board_file, kicad_cli, timeout), None, False
     except subprocess.TimeoutExpired as e:
         return None, 'census timed out after %s s' % (e.timeout,), True
     except Exception as e:
@@ -916,7 +929,31 @@ def _rollback_to_snapshot(b, snap):
         for _i in range(n - have.get(k, 0)): _restore_key(b, k)
     if list(b.Zones()): refill(b)
 
-def cmd_fix_violations(board_path, out_path, faults, kicad_cli='kicad-cli'):
+def _stage_census_sidecars(src_board, census_file):
+    # #316: KiCad reads netclasses from <board>.kicad_pro and custom
+    # rules from <board>.kicad_dru beside the board under test. The
+    # census copies live in a temp dir under their own names, so
+    # without staging the census judged under default rules while
+    # the pipeline gate (which reads the run's staged copies) judged
+    # under the project's -- a fix could stand in the census and
+    # fail the gate. Stage the source board's project files beside
+    # each census file (the cmd_krt_route pattern). Absent files
+    # stage nothing: the census then judges as it did before.
+    import shutil
+    src_stem = os.path.splitext(src_board)[0]
+    dst_stem = os.path.splitext(census_file)[0]
+    for ext in ('.kicad_pro', '.kicad_dru'):
+        src = src_stem + ext
+        if os.path.exists(src): shutil.copy(src, dst_stem + ext)
+
+def _stage_census_timeout(t0, budget):
+    # #316: a census never outlives the stage budget containing it
+    # (900 s of its own when no budget is running).
+    import time
+    if budget is None: return 900
+    return max(1.0, min(900.0, budget - (time.monotonic() - t0)))
+
+def cmd_fix_violations(board_path, out_path, faults, kicad_cli='kicad-cli', budget=None, deadline=None):
     # faults: [{type, x, y, nets: [candidate offender nets, in
     # order]}] -- the router-added faults from the pipeline's base
     # diff (#155). Each fault is attempted per candidate net until
@@ -937,52 +974,112 @@ def cmd_fix_violations(board_path, out_path, faults, kicad_cli='kicad-cli'):
     # a census timeout also reports timeout_hit /
     # timeout_children ['fix_census'] so the pipeline labels the
     # run non-deterministic through the #269/#302 channel.
-    import shutil, tempfile
+    # #316: three census-honesty fixes on top. (1) The census files
+    # are staged with the source board's .kicad_pro / .kicad_dru
+    # beside them (_stage_census_sidecars), so the recount judges
+    # under the project's own rules, as the gate does. (2) A standing
+    # attempt must also not grow the census's unconnected items or
+    # pour splits (read from the same census JSON) -- the per-fault
+    # form of the aggregate gate's connectivity terms, so one fix
+    # can no longer pass per fault and sink the batch in aggregate.
+    # (3) `budget` (seconds; the pipeline passes the worker timeout
+    # minus a reserve) bounds the whole stage: once exhausted, no
+    # further fault is attempted, the fixes already standing are
+    # saved, the un-attempted faults are recorded 'not_attempted',
+    # and the result carries budget_exhausted plus the #307 timeout
+    # labelling (child 'fix_budget') -- where a kill at the worker
+    # timeout would have discarded everything, unlabelled.
+    # `deadline` (an absolute monotonic end time) is the shared
+    # form main() passes: computed once for the whole worker call,
+    # it is converted below to the budget remaining at entry, so
+    # a _with_yield retry measures against the same end time
+    # instead of restarting the clock (owner hold on PR #355).
+    import shutil, tempfile, time
+    t0 = time.monotonic()  # #316: the stage budget clock starts at entry
+    if deadline is not None:
+        # #316 (owner hold, PR #355): a shared end time governs the
+        # whole worker call -- convert it to the budget remaining
+        # at this entry, so the checks and census caps below
+        # measure against the same end time on a yield retry as on
+        # the first call, never a fresh full budget.
+        budget = deadline - t0
     b = pcbnew.LoadBoard(board_path); refill(b)
     fixed, failed, outcomes = [], [], []
     timeout_hit = False  # #307: any census wall-clock timeout in this call
+    timeout_children = []  # #316: 'fix_census' (#307) and/or 'fix_budget'
+    budget_exhausted = False
     tmpd = tempfile.mkdtemp(prefix='fix165-')
     try:
         for fi, f in enumerate(faults):
+            if budget is not None and time.monotonic() - t0 >= budget:
+                # #316: stop attempting; what stands is saved below.
+                budget_exhausted = True
+                for f2 in faults[fi:]:
+                    rec2 = {'type': f2.get('type'), 'x': f2.get('x'), 'y': f2.get('y'), 'net': (f2.get('nets') or [None])[0]}
+                    failed.append(rec2)
+                    outcomes.append({'type': f2.get('type'), 'x': f2.get('x'), 'y': f2.get('y'), 'net': rec2['net'],
+                                     'outcome': 'not_attempted', 'attempts': []})
+                break
             x, y = float(f['x']), float(f['y'])
             snap = _snapshot_tracks(b)
             before_file = os.path.join(tmpd, 'fault-%03d-before.kicad_pcb' % fi)
             after_file = os.path.join(tmpd, 'fault-%03d-after.kicad_pcb' % fi)
             pcbnew.SaveBoard(before_file, b)  # the pre-fault state, for the census if an attempt stands
-            faults_before = None  # lazy: the census DRC runs only when an attempt stands
+            _stage_census_sidecars(board_path, before_file)  # #316: judge under the project's own rules
+            census_before = None  # lazy: the census DRC runs only when an attempt stands
             attempts = []
             ok = None
             for net in (f.get('nets') or []):
                 if not _fix_one_violation(b, net, x, y):
-                    attempts.append({'net': net, 'outcome': 'failed', 'faults_before': None, 'faults_after': None})
+                    attempts.append({'net': net, 'outcome': 'failed', 'faults_before': None, 'faults_after': None, 'unconnected_before': None, 'unconnected_after': None, 'pour_before': None, 'pour_after': None})
                     continue
-                if faults_before is None:
-                    faults_before, cerr, ctmo = _census_count(before_file, kicad_cli)
+                if census_before is None:
+                    census_before, cerr, ctmo = _census_count(before_file, kicad_cli, _stage_census_timeout(t0, budget))
                     if cerr is not None:
                         # #307: the pre-fault census failed, so this
                         # standing attempt cannot be verified -- roll
                         # it back and fail THIS fault only; verified
                         # fixes from earlier faults (and the rest of
                         # the batch) are untouched.
-                        if ctmo: timeout_hit = True
+                        if ctmo:
+                            timeout_hit = True; timeout_children.append('fix_census')
                         _rollback_to_snapshot(b, snap)
-                        attempts.append({'net': net, 'outcome': 'census_error', 'reason': cerr, 'faults_before': None, 'faults_after': None})
+                        attempts.append({'net': net, 'outcome': 'census_error', 'reason': cerr, 'faults_before': None, 'faults_after': None, 'unconnected_before': None, 'unconnected_after': None, 'pour_before': None, 'pour_after': None})
                         break
                 pcbnew.SaveBoard(after_file, b)
-                faults_after, cerr, ctmo = _census_count(after_file, kicad_cli)
+                _stage_census_sidecars(board_path, after_file)  # #316: the recount judges under the same rules
+                census_after, cerr, ctmo = _census_count(after_file, kicad_cli, _stage_census_timeout(t0, budget))
                 if cerr is not None:
                     # #307: same treatment for the post-attempt census.
-                    if ctmo: timeout_hit = True
+                    if ctmo:
+                        timeout_hit = True; timeout_children.append('fix_census')
                     _rollback_to_snapshot(b, snap)
-                    attempts.append({'net': net, 'outcome': 'census_error', 'reason': cerr, 'faults_before': faults_before, 'faults_after': None})
+                    attempts.append({'net': net, 'outcome': 'census_error', 'reason': cerr, 'faults_before': census_before['faults'], 'faults_after': None, 'unconnected_before': census_before['unconnected'], 'unconnected_after': None, 'pour_before': census_before['pour_unconnected'], 'pour_after': None})
                     break
-                if faults_after <= faults_before:
-                    attempts.append({'net': net, 'outcome': 'fixed', 'faults_before': faults_before, 'faults_after': faults_after})
+                att = {'net': net, 'faults_before': census_before['faults'], 'faults_after': census_after['faults'],
+                       'unconnected_before': census_before['unconnected'], 'unconnected_after': census_after['unconnected'],
+                       'pour_before': census_before['pour_unconnected'], 'pour_after': census_after['pour_unconnected']}
+                if (census_after['faults'] <= census_before['faults']
+                        and census_after['unconnected'] <= census_before['unconnected']
+                        and census_after['pour_unconnected'] <= census_before['pour_unconnected']):
+                    att['outcome'] = 'fixed'
+                    attempts.append(att)
                     ok = net; break
                 _rollback_to_snapshot(b, snap)
-                attempts.append({'net': net, 'outcome': 'rolled_back', 'faults_before': faults_before, 'faults_after': faults_after})
+                att['outcome'] = 'rolled_back'
+                if census_after['faults'] <= census_before['faults']:
+                    # #316: the fault count held -- the connectivity
+                    # terms are what regressed; name which.
+                    if census_after['unconnected'] > census_before['unconnected']:
+                        att['reason'] = 'unconnected grew %d -> %d' % (census_before['unconnected'], census_after['unconnected'])
+                    elif census_after['pour_unconnected'] > census_before['pour_unconnected']:
+                        att['reason'] = 'pour splits grew %d -> %d' % (census_before['pour_unconnected'], census_after['pour_unconnected'])
+                attempts.append(att)
             for a in attempts:
-                if a['faults_before'] is None: a['faults_before'] = faults_before
+                if a['faults_before'] is None and census_before is not None:
+                    a['faults_before'] = census_before['faults']
+                    a['unconnected_before'] = census_before['unconnected']
+                    a['pour_before'] = census_before['pour_unconnected']
             rec = {'type': f.get('type'), 'x': f.get('x'), 'y': f.get('y'), 'net': ok or (f.get('nets') or [None])[0]}
             (fixed if ok else failed).append(rec)
             outcomes.append({'type': f.get('type'), 'x': f.get('x'), 'y': f.get('y'), 'net': rec['net'],
@@ -993,8 +1090,13 @@ def cmd_fix_violations(board_path, out_path, faults, kicad_cli='kicad-cli'):
     if fixed:
         refill(b); pcbnew.SaveBoard(out_path, b)
     res = {'status': 'ok' if fixed else 'none', 'fixed': fixed, 'failed': failed, 'fault_outcomes': outcomes}
+    if budget_exhausted:
+        # #316: the stage stopped on its budget -- a timing-shaped
+        # outcome, so it rides the #307 labelling channel too.
+        res['budget_exhausted'] = True
+        timeout_hit = True; timeout_children.append('fix_budget')
     if timeout_hit:
-        res['timeout_hit'] = True; res['timeout_children'] = ['fix_census']  # #307: the pipeline labels the run non-deterministic (#302 flag, never deadline_hit)
+        res['timeout_hit'] = True; res['timeout_children'] = sorted(set(timeout_children))  # #307: the pipeline labels the run non-deterministic (#302 flag, never deadline_hit)
     return res
 
 # ---------------------------------------------------------------- skeleton
@@ -4735,6 +4837,15 @@ def _merge_timeout_fields(dst, src):
     return out
 
 
+def _stage_end_time(budget):
+    # #316 (owner hold, PR #355): the fix_violations stage budget
+    # as one absolute end time on the monotonic clock, computed
+    # once per worker call in main() and passed through
+    # _with_yield, so the first call and any yield retry share it.
+    import time
+    return None if budget is None else time.monotonic() + budget
+
+
 def _with_yield(fn, is_fail):
     # #63 yield: the reservation is a planning preference, not a
     # veto -- the ticket's own rule is that it 'yields first under
@@ -4814,7 +4925,10 @@ def main():
     if a.cmd == 'summary': res = cmd_summary(a.board, fast=getattr(a, 'fast', False))
     elif a.cmd == 'scorecard': res = cmd_scorecard(a.board)
     elif a.cmd == 'skeleton': res = cmd_skeleton(a.board)
-    elif a.cmd == 'fix_violations': res = _with_yield(lambda: cmd_fix_violations(a.board, a.out, json.load(open(a.faults)), kicad_cli=a.kicad_cli), lambda r: not r.get('fixed'))
+    elif a.cmd == 'fix_violations':
+        _fv_budget = getattr(a, 'budget', None)
+        _fv_end = _stage_end_time(_fv_budget)  # #316 (owner hold, PR #355): ONE end time for the whole worker call, computed once here -- the yield retry measures against the same end time, so it can never spend a second full budget inside the worker timeout
+        res = _with_yield(lambda: cmd_fix_violations(a.board, a.out, json.load(open(a.faults)), kicad_cli=a.kicad_cli, budget=_fv_budget, deadline=_fv_end), lambda r: not r.get('fixed') and not r.get('budget_exhausted'))  # #316: --budget bounds the stage; a budget-exhausted result is not yield-retried (the stage already stopped on the shared end time with what stands saved)
     elif a.cmd == 'strip': res = cmd_strip(a.board, a.out)
     elif a.cmd == 'finish_leg': res = _with_yield(lambda: cmd_finish_leg(a.board, a.out, a.net, attempt_select=bool(getattr(a, 'attempt_select', False))), lambda r: r.get('status') not in ('routed', 'already_connected'))
     elif a.cmd == 'finish_probe': res = cmd_finish_probe(a.board, a.net, tuple(v for v in (a.victims or '').split(',') if v))
