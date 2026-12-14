@@ -54,7 +54,7 @@ def project_stem(board_path):
     # The project name is the sibling .kicad_pro file's stem (KiCad's
     # project layout makes the .kicad_pro filename the project name;
     # BOARD.GetProject().GetProjectName() is not exposed in the
-    # KiCad 10.0.8 Python bindings). Prefer the .kicad_pro that
+    # KiCad 10.0.9 Python bindings). Prefer the .kicad_pro that
     # shares the board's stem; else, when the directory holds exactly
     # one .kicad_pro, that is the project; else the board stem.
     # Generated suffixes are stripped from whichever stem wins.

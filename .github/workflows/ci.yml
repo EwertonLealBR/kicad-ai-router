@@ -1,7 +1,7 @@
 # v1.11.5 (#122): the suite used to run only when someone ran it by
 # hand, and a later commit could quietly undo an earlier fix. CI now
 # runs the tests on every push, inside the backend image (Ubuntu
-# 24.04 + KiCad 10.0.8, which carries pcbnew/numpy/scipy), and
+# 24.04 + KiCad 10.0.9, which carries pcbnew/numpy/scipy), and
 # validates the PCM package + repository index on every build.
 name: CI
 
