@@ -5,7 +5,7 @@ RUN apt-get update \
  && add-apt-repository -y ppa:kicad/kicad-10.0-releases \
  && apt-get update \
  && apt-get install -y --no-install-recommends \
-      kicad=10.0.8~ubuntu24.04.1 kicad-footprints=10.0.8~ubuntu24.04.1 kicad-symbols=10.0.8~ubuntu24.04.1 \
+      kicad=10.0.9~ubuntu24.04.1 kicad-footprints=10.0.9~ubuntu24.04.1 kicad-symbols=10.0.9~ubuntu24.04.1 \
       python3 python3-numpy python3-scipy python3-pip curl unzip git fontconfig g++ \
  && rm -rf /var/lib/apt/lists/*
 # v1.9.5 (Phase 1.2): portfolio engines. Freerouting 2.5.0 JVM

@@ -10,6 +10,25 @@ open-schematics) are named as published by their authors.
 
 Entries below are in a single descending order, newest first (the pre-version dated records from 2026-11-21 close the file).  The README-style sections that used to sit here (Install / Use / Modes / Honest limits) moved to the README appendix on 2026-11-25 (#149 D10).
 
+## Unreleased -- KiCad 10.0.9 pin (2026-12-14)
+
+- docker/Dockerfile: the KiCad pin moves from 10.0.8~ubuntu24.04.1 to
+  10.0.9~ubuntu24.04.1 (kicad, kicad-footprints, kicad-symbols). The
+  KiCad 10.0 PPA superseded 10.0.8 on 2026-12-12, so the pinned
+  version no longer installs and every CI image build failed before
+  any test ran (#356). The version mentions in the ci.yml header
+  comment and in ai_router/naming.py move with the pin.
+- Gate check (the KiCad version is part of the judge): the delivered
+  mapone, hbridge, co2mon and vumeter boards were re-gated under the
+  old image (KiCad 10.0.8) and a new image built from this change
+  (KiCad 10.0.9), identical staged inputs and identical measuring
+  code -- the full gate record (gate triple, per-type census, via
+  count) is identical under both versions on all four boards, and
+  one mapone AUTO run end to end on the new image reproduces the
+  10.0.8 result byte-identically (gate 0/0/0, result sha256
+  b406ff0d76e4ab130e504230bca0e9328dc125319183fe741af0da3e0b308367).
+  Record: agent-runs/fix-356/RESULTS-356.md.
+
 ## Unreleased -- backend web UI & accounts (branch backend-ui, 2026-11-29)
 
 The Docker backend grew a real operator UI with user accounts,
