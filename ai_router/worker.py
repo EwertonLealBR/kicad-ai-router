@@ -953,7 +953,7 @@ def _stage_census_timeout(t0, budget):
     if budget is None: return 900
     return max(1.0, min(900.0, budget - (time.monotonic() - t0)))
 
-def cmd_fix_violations(board_path, out_path, faults, kicad_cli='kicad-cli', budget=None):
+def cmd_fix_violations(board_path, out_path, faults, kicad_cli='kicad-cli', budget=None, deadline=None):
     # faults: [{type, x, y, nets: [candidate offender nets, in
     # order]}] -- the router-added faults from the pipeline's base
     # diff (#155). Each fault is attempted per candidate net until
@@ -989,8 +989,20 @@ def cmd_fix_violations(board_path, out_path, faults, kicad_cli='kicad-cli', budg
     # and the result carries budget_exhausted plus the #307 timeout
     # labelling (child 'fix_budget') -- where a kill at the worker
     # timeout would have discarded everything, unlabelled.
+    # `deadline` (an absolute monotonic end time) is the shared
+    # form main() passes: computed once for the whole worker call,
+    # it is converted below to the budget remaining at entry, so
+    # a _with_yield retry measures against the same end time
+    # instead of restarting the clock (owner hold on PR #355).
     import shutil, tempfile, time
     t0 = time.monotonic()  # #316: the stage budget clock starts at entry
+    if deadline is not None:
+        # #316 (owner hold, PR #355): a shared end time governs the
+        # whole worker call -- convert it to the budget remaining
+        # at this entry, so the checks and census caps below
+        # measure against the same end time on a yield retry as on
+        # the first call, never a fresh full budget.
+        budget = deadline - t0
     b = pcbnew.LoadBoard(board_path); refill(b)
     fixed, failed, outcomes = [], [], []
     timeout_hit = False  # #307: any census wall-clock timeout in this call
@@ -4825,6 +4837,15 @@ def _merge_timeout_fields(dst, src):
     return out
 
 
+def _stage_end_time(budget):
+    # #316 (owner hold, PR #355): the fix_violations stage budget
+    # as one absolute end time on the monotonic clock, computed
+    # once per worker call in main() and passed through
+    # _with_yield, so the first call and any yield retry share it.
+    import time
+    return None if budget is None else time.monotonic() + budget
+
+
 def _with_yield(fn, is_fail):
     # #63 yield: the reservation is a planning preference, not a
     # veto -- the ticket's own rule is that it 'yields first under
@@ -4904,7 +4925,10 @@ def main():
     if a.cmd == 'summary': res = cmd_summary(a.board, fast=getattr(a, 'fast', False))
     elif a.cmd == 'scorecard': res = cmd_scorecard(a.board)
     elif a.cmd == 'skeleton': res = cmd_skeleton(a.board)
-    elif a.cmd == 'fix_violations': res = _with_yield(lambda: cmd_fix_violations(a.board, a.out, json.load(open(a.faults)), kicad_cli=a.kicad_cli, budget=getattr(a, 'budget', None)), lambda r: not r.get('fixed') and not r.get('budget_exhausted'))  # #316: --budget bounds the stage; a budget-exhausted result is not yield-retried (the retry would spend a second budget inside the same worker timeout and be killed mid-stage, losing what stands)
+    elif a.cmd == 'fix_violations':
+        _fv_budget = getattr(a, 'budget', None)
+        _fv_end = _stage_end_time(_fv_budget)  # #316 (owner hold, PR #355): ONE end time for the whole worker call, computed once here -- the yield retry measures against the same end time, so it can never spend a second full budget inside the worker timeout
+        res = _with_yield(lambda: cmd_fix_violations(a.board, a.out, json.load(open(a.faults)), kicad_cli=a.kicad_cli, budget=_fv_budget, deadline=_fv_end), lambda r: not r.get('fixed') and not r.get('budget_exhausted'))  # #316: --budget bounds the stage; a budget-exhausted result is not yield-retried (the stage already stopped on the shared end time with what stands saved)
     elif a.cmd == 'strip': res = cmd_strip(a.board, a.out)
     elif a.cmd == 'finish_leg': res = _with_yield(lambda: cmd_finish_leg(a.board, a.out, a.net, attempt_select=bool(getattr(a, 'attempt_select', False))), lambda r: r.get('status') not in ('routed', 'already_connected'))
     elif a.cmd == 'finish_probe': res = cmd_finish_probe(a.board, a.net, tuple(v for v in (a.victims or '').split(',') if v))
