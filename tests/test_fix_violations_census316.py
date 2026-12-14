@@ -64,6 +64,21 @@ Four defects, one test group each:
    their worker-side record), and the worker call must carry the
    --budget the stage budget comes from.
 
+5) Shared stage-budget deadline (owner hold on PR #355,
+   2026-12-14). main() wraps the stage in _with_yield, and the
+   budget clock started inside cmd_fix_violations, so a first
+   call that used most of its budget, fixed nothing and did NOT
+   exhaust it was retried under a fresh full budget inside the
+   same worker timeout. main() now computes one end time from
+   --budget and passes it through: the retry measures against
+   the same end time. Driven through the real main() with the
+   census stubbed slow (0.35 s per run) and always regressing
+   (1 fault before, 2 after), so every attempt rolls back:
+   budget 3.4 s, four faults at ~0.72 s each -- the first call
+   spends ~2.9 s, fixes nothing and does not exhaust the
+   budget; the retry must stop on the shared end time and
+   carry the budget label.
+
 Cases 1 and 2 run in subprocesses: the worker's in-process caches
 make repeated cmd_fix_violations calls in one process stateful
 (the test_fix_violations_census_error.py lesson), and production
@@ -273,6 +288,55 @@ def _budget_checks():
         check('budget: cmd_fix_violations accepts a stage budget (%s)' % e, False)
     return fails
 
+def _shared_deadline_checks():
+    import json, tempfile, time
+    sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', 'ai_router'))
+    try:
+        import pcbnew
+    except ImportError:
+        import pytest
+        pcbnew = pytest.importorskip('pcbnew')
+    w = _load_worker()
+    fails = []
+    def check(name, cond):
+        print(('PASS ' if cond else 'FAIL ') + name)
+        if not cond: fails.append(name)
+    b = pcbnew.BOARD()
+    nn = pcbnew.NETINFO_ITEM(b, 'N'); b.Add(nn)
+    tmp = tempfile.mkdtemp(); p_in = os.path.join(tmp, 'in.kicad_pcb'); pcbnew.SaveBoard(p_in, b)
+    p_out = os.path.join(tmp, 'out.kicad_pcb')
+    faults = [{'type': 'track_dangling', 'x': float(i), 'y': 0.0, 'nets': ['N']} for i in range(4)]
+    fp = os.path.join(tmp, 'faults.json')
+    with open(fp, 'w') as fh: json.dump(faults, fh)
+    rp = os.path.join(tmp, 'result.json')
+    w._fix_one_violation = lambda bb, net, x, y, radius=3.0: True
+    def slow_flat_census(board_file, kicad_cli, timeout=900):
+        time.sleep(0.35)
+        if '-before' in os.path.basename(board_file):
+            return {'faults': 1, 'unconnected': 0, 'pour_unconnected': 0}, None, False
+        return {'faults': 2, 'unconnected': 0, 'pour_unconnected': 0}, None, False
+    w._census_count = slow_flat_census
+    argv = sys.argv
+    sys.argv = ['worker.py', 'fix_violations', '--board', p_in, '--out', p_out,
+                '--faults', fp, '--budget', '3.4', '--skeleton', '--result', rp]
+    t0 = time.monotonic()
+    try:
+        w.main()
+    finally:
+        sys.argv = argv
+    elapsed = time.monotonic() - t0
+    r = json.load(open(rp))
+    ocs = [o['outcome'] for o in r.get('fault_outcomes') or []]
+    check('shared deadline: the retry stops on the shared end time and carries the budget label',
+          r.get('budget_exhausted') is True and r.get('timeout_hit') is True and r.get('timeout_children') == ['fix_budget'])
+    check('shared deadline: the returned result is the stopped retry (skeleton_yield set, faults left not_attempted)',
+          r.get('skeleton_yield') is True and len(ocs) == 4 and ocs.count('not_attempted') >= 3 and 'fixed' not in ocs)
+    check('shared deadline: the first call used most of the budget (the run passes one full budget)',
+          elapsed > 3.4)
+    check('shared deadline: the whole worker call stays inside one budget plus one fault attempt',
+          elapsed < 4.9)
+    return fails
+
 def _pipeline_checks():
     import tempfile
     sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', 'ai_router'))
@@ -340,6 +404,11 @@ def test_stage_budget():
     pytest.importorskip('pcbnew')
     assert not _budget_checks()
 
+def test_yield_retry_shares_stage_deadline():
+    import pytest
+    pytest.importorskip('pcbnew')
+    assert not _shared_deadline_checks()
+
 def test_aggregate_revert_outcomes():
     import pytest
     pytest.importorskip('pcbnew')
@@ -349,7 +418,7 @@ if __name__ == '__main__':
     if len(sys.argv) > 1 and sys.argv[1] in CASES:
         sys.exit(_case_main(sys.argv[1]))
     _bad = [c for c in CASES if not _run_case_subprocess(c)]
-    _f = _budget_checks() + _pipeline_checks()
+    _f = _budget_checks() + _pipeline_checks() + _shared_deadline_checks()
     if _bad or _f:
         print('FAILED cases:', _bad, 'FAILED checks:', _f); sys.exit(1)
     print('fix_violations census honesty (#316) OK')
