@@ -56,8 +56,26 @@ the child (race_leg.py) and serialise its outcome to
 leg-result.json, so the _run_leg case asserts the record survives
 the JSON round-trip the race path makes.
 
+Hold round (owner review): the flags exist only on the
+phase-4-end engine; the phase-2-end engine the shipped image
+installs REJECTS them (exit 2, 'argument was not expected',
+measured 2026-12-14) and both generations report 0.12.1, so
+route_flags now gates each ticked flag on a capability probe of
+the binary itself (engine_run.engine_flag_support: one
+`route --help` per binary, cached by path + sha256). A ticked
+flag the probe positively reports as unsupported is omitted,
+logged once ('engine does not support --finish-rip-walls;
+setting ignored') and recorded as engine_flags_ignored in the
+ledger and the run record; an unprobeable engine keeps the
+historical append. The gate cases below drive that end to end
+through _run_auto_once with fake engines whose --help lacks /
+has the flags. The three script-driven cases (variant x2, race
+leg) now use the #233 pattern on Windows (the stub body in a
+file named 'route', the engine path sys.executable, _stub_cwd)
+-- a shebang script cannot exec there (WinError 193).
+
 Run: python3 tests/test_item3_step2_wiring.py"""
-import importlib.machinery, importlib.util, json, os, stat, subprocess, sys, tempfile
+import contextlib, importlib.machinery, importlib.util, json, os, stat, subprocess, sys, tempfile
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', 'ai_router'))
 os.environ.pop('AIR_DEADLINE_EPOCH', None)
 import config as cfg_mod
@@ -199,10 +217,39 @@ sys.exit(3)
 '''
 
 
+@contextlib.contextmanager
+def _stub_cwd(d):
+    # #233: on Windows the fake engine is found by the
+    # interpreter as ./route -- run the exec'ing tests with
+    # the stub's temp dir as cwd (saved and restored). A
+    # no-op everywhere else.
+    if os.name != 'nt':
+        yield
+        return
+    old = os.getcwd()
+    os.chdir(d)
+    try:
+        yield
+    finally:
+        os.chdir(old)
+
+
 def _pipe(route_json):
     d = tempfile.mkdtemp(prefix='air-step2-')
-    tm = os.path.join(d, 'faketm')
-    open(tm, 'w').write(FAKE_TM % repr(route_json)); os.chmod(tm, stat.S_IRWXU)
+    if os.name == 'nt':
+        # #233 (test_relax_round_budget): Windows cannot exec a
+        # shebang script (WinError 193). The interpreter opens
+        # the script named by its first argument relative to the
+        # cwd, so the stub body lives in a file named 'route' in
+        # this temp dir, the engine path is sys.executable
+        # itself, and the exec'ing tests run under _stub_cwd.
+        # The shebang line is a comment to the interpreter; the
+        # body is byte-identical to the POSIX stub.
+        open(os.path.join(d, 'route'), 'w').write(FAKE_TM % repr(route_json))
+        tm = sys.executable
+    else:
+        tm = os.path.join(d, 'faketm')
+        open(tm, 'w').write(FAKE_TM % repr(route_json)); os.chmod(tm, stat.S_IRWXU)
     pipe = object.__new__(pl.Pipeline)
     pipe.workdir = d; pipe.pass_no = 0; pipe._oseq = 0; pipe.ledger = []
     pipe.board_path = os.path.join(d, 'input.kicad_pcb')
@@ -227,7 +274,8 @@ def test_variant_win_exit_reason_recorded():
     pipe = _pipe({'exit_code': 3, 'stopped_by': 'work', 'route_open_only': False,
                   'open_at_start': 2, 'seconds': 1.5,
                   'exit_reason': 'unconnected_after_refill'})
-    g = pipe.tool_portfolio(['tm_relax'])
+    with _stub_cwd(pipe.workdir):
+        g = pipe.tool_portfolio(['tm_relax'])
     assert g is not None
     lr = pipe.last_route
     assert lr['exit_reason'] == 'unconnected_after_refill', lr
@@ -241,7 +289,8 @@ def test_variant_win_exit_reason_recorded():
 def test_variant_win_exit_reason_absent_records_none():
     pipe = _pipe({'exit_code': 3, 'stopped_by': 'work', 'route_open_only': False,
                   'open_at_start': 2, 'seconds': 1.5})
-    g = pipe.tool_portfolio(['tm_relax'])
+    with _stub_cwd(pipe.workdir):
+        g = pipe.tool_portfolio(['tm_relax'])
     assert g is not None
     lr = pipe.last_route
     assert 'exit_reason' in lr and lr['exit_reason'] is None, lr
@@ -256,7 +305,8 @@ def test_race_leg_outcome_carries_exit_reason_through_json():
     # serialisation, which is the whole race-leg data path.
     pipe = _pipe({'exit_code': 3, 'stopped_by': 'work', 'route_open_only': False,
                   'open_at_start': 2, 'seconds': 1.5, 'exit_reason': 'complete'})
-    oc = pipe._run_leg('tm_relax')
+    with _stub_cwd(pipe.workdir):
+        oc = pipe._run_leg('tm_relax')
     assert oc['status'] == 'finished', oc
     assert oc['route']['exit_reason'] == 'complete', oc
     oc2 = json.loads(json.dumps(oc, default=str))
@@ -287,6 +337,144 @@ def test_build_cfg_forwards_flags():
     assert cfg['finish_rip_walls'] is False and cfg['pair_negotiate'] is False, cfg
 
 
+# ------------------------------------------- hold round: the flag gate
+
+def _gate_engine(help_text):
+    # A fake engine whose `route --help` output is help_text and
+    # which records every argv it is exec'd with (one JSON list
+    # per line of the rec file). Delivered via the #233 pattern,
+    # like _pipe's stub. The probe caches are cleared at build:
+    # on Windows every stub IS sys.executable, so the (path,
+    # sha256) cache key would collide across stubs -- a test
+    # artefact of the pattern, not of the probe (production
+    # engines are distinct binary files, distinctly hashed).
+    for _cache in ('_flag_probe_cache', '_flag_sha_memo'):
+        _c = getattr(er, _cache, None)
+        if _c is not None: _c.clear()
+    d = tempfile.mkdtemp(prefix='air-step2-gate-')
+    rec = os.path.join(d, 'argv.jsonl')
+    rj = {'exit_code': 3, 'routed': 1, 'connections': 1,
+          'exit_reason': 'open_connections'}
+    body = ('#!/usr/bin/env python3\n'
+            'import json, sys\n'
+            'a = sys.argv[1:]\n'
+            'with open(@REC@, "a") as f: f.write(json.dumps(a) + chr(10))\n'
+            'if "--help" in a:\n'
+            '    sys.stdout.write(@HELP@)\n'
+            '    sys.exit(0)\n'
+            'out = a[a.index("-o") + 1]\n'
+            'open(out, "w").write("board")\n'
+            'if "--json" in a:\n'
+            '    json.dump(@RJ@, open(a[a.index("--json") + 1], "w"))\n'
+            'sys.exit(3)\n')
+    body = body.replace('@REC@', repr(rec)).replace('@HELP@', repr(help_text)).replace('@RJ@', repr(rj))
+    if os.name == 'nt':
+        open(os.path.join(d, 'route'), 'w').write(body)
+        tm = sys.executable
+    else:
+        tm = os.path.join(d, 'faketm')
+        open(tm, 'w').write(body); os.chmod(tm, stat.S_IRWXU)
+    return tm, rec, d
+
+
+def _recorded(rec):
+    if not os.path.exists(rec):
+        return []
+    with open(rec) as f:
+        return [json.loads(l) for l in f if l.strip()]
+
+
+def test_route_flags_gate_on_probe():
+    tm_no, _r1, d_no = _gate_engine('usage: tracemaker route [options]\n')
+    tm_yes, _r2, d_yes = _gate_engine('usage: tracemaker route [options]\n  --finish-rip-walls  rip walls\n  --pair-negotiate  pair negotiation\n')
+    with _stub_cwd(d_no):
+        ig = []
+        flags = er.route_flags({'tracemaker_path': tm_no, 'finish_rip_walls': True, 'pair_negotiate': True}, 40000000, ignored_out=ig)
+        assert '--finish-rip-walls' not in flags and '--pair-negotiate' not in flags, flags
+        assert ig == ['--finish-rip-walls', '--pair-negotiate'], ig
+        assert er.engine_flag_support(tm_no) == frozenset()
+    with _stub_cwd(d_yes):
+        ig = []
+        flags = er.route_flags({'tracemaker_path': tm_yes, 'finish_rip_walls': True, 'pair_negotiate': True}, 40000000, ignored_out=ig)
+        assert '--finish-rip-walls' in flags and '--pair-negotiate' in flags, flags
+        assert ig == [], ig
+        assert er.engine_flag_support(tm_yes) == frozenset({'--finish-rip-walls', '--pair-negotiate'})
+
+
+def test_probe_cache_one_help_call_per_binary():
+    tm, rec, d = _gate_engine('usage: tracemaker route [options]\n')
+    cfg = {'tracemaker_path': tm, 'finish_rip_walls': True, 'pair_negotiate': True}
+    with _stub_cwd(d):
+        for _ in range(3):
+            ig = []
+            flags = er.route_flags(cfg, 40000000, ignored_out=ig)
+            assert '--finish-rip-walls' not in flags and '--pair-negotiate' not in flags, flags
+            assert ig == ['--finish-rip-walls', '--pair-negotiate'], ig
+        assert er.engine_flag_support(tm) == frozenset()
+    helps = [a for a in _recorded(rec) if '--help' in a]
+    assert len(helps) == 1, helps
+
+
+AUTO_GATE = {'unconnected_total': 0, 'copper_violations': 0, 'violations_total': 0,
+             'banned_layer_tracks': 0, 'split_nets': [], 'split_signal_nets': [],
+             'split_pour_nets': [], 'pour_nets': [], 'pour_items': 0, 'classes': {}}
+
+
+def _auto_shell(tm):
+    # The _engine_shell pass rig, extended with the AUTO stage
+    # stubs so _run_auto_once can drive the REAL tool_route (and
+    # its real route_flags probe) end to end.
+    pipe = _engine_shell()
+    pipe.cfg = {'tracemaker_path': tm, 'work': 40000000,
+                'engine_portfolio': '', 'max_passes': 1,
+                'first_nets_policy': 'none', 'fix_violations': False,
+                'finish_rip_walls': True, 'pair_negotiate': True}
+    pipe.tool_gate = lambda board=None: dict(AUTO_GATE)
+    pipe.tool_board_summary = lambda: {'nets': [], 'pour_nets': []}
+    pipe.tool_scorecard = lambda: {}
+    pipe.tool_prune = lambda: None
+    pipe.finalize = lambda: pipe.current
+    pipe.logs = []
+    pipe.log = lambda m: pipe.logs.append(m)
+    return pipe
+
+
+def test_gate_unsupported_engine_end_to_end():
+    # The shipped image's situation: both flags ticked, the
+    # engine (phase-2-end shape) has neither. The run must still
+    # deliver, with the flags off its command line and the
+    # omission logged + recorded, never a failed leg.
+    tm, rec, d = _gate_engine('usage: tracemaker route [options]\n')
+    pipe = _auto_shell(tm)
+    with _stub_cwd(d):
+        res = orc._run_auto_once(pipe.cfg, pipe, lambda m: None)
+    assert res['engine_flags_ignored'] == ['--finish-rip-walls', '--pair-negotiate'], res
+    assert pipe._engine_flags_ignored == ['--finish-rip-walls', '--pair-negotiate']
+    recs = [e for e in pipe.ledger if e['step'] == 'engine_flags_ignored']
+    assert recs and recs[-1]['data']['engine_flags_ignored'] == ['--finish-rip-walls', '--pair-negotiate'], pipe.ledger
+    assert 'engine does not support --finish-rip-walls; setting ignored' in pipe.logs, pipe.logs
+    assert 'engine does not support --pair-negotiate; setting ignored' in pipe.logs, pipe.logs
+    routes = [a for a in _recorded(rec) if '--help' not in a]
+    assert routes, 'the engine never routed'
+    for a in routes:
+        assert '--work' in a, a
+        assert '--finish-rip-walls' not in a and '--pair-negotiate' not in a, a
+
+
+def test_gate_supported_engine_end_to_end():
+    tm, rec, d = _gate_engine('usage: tracemaker route [options]\n  --finish-rip-walls  rip walls\n  --pair-negotiate  pair negotiation\n')
+    pipe = _auto_shell(tm)
+    with _stub_cwd(d):
+        res = orc._run_auto_once(pipe.cfg, pipe, lambda m: None)
+    assert res['engine_flags_ignored'] == [], res
+    assert not [e for e in pipe.ledger if e['step'] == 'engine_flags_ignored'], pipe.ledger
+    assert not [m for m in pipe.logs if 'setting ignored' in m], pipe.logs
+    routes = [a for a in _recorded(rec) if '--help' not in a]
+    assert routes and all('--finish-rip-walls' in a and '--pair-negotiate' in a for a in routes), routes
+
+
+
+
 if __name__ == '__main__':
     test_flags_absent_by_default()
     test_finish_rip_walls_flag_follows_setting()
@@ -300,4 +488,8 @@ if __name__ == '__main__':
     test_race_leg_outcome_carries_exit_reason_through_json()
     test_backend_default_config_flags_off()
     test_build_cfg_forwards_flags()
+    test_route_flags_gate_on_probe()
+    test_probe_cache_one_help_call_per_binary()
+    test_gate_unsupported_engine_end_to_end()
+    test_gate_supported_engine_end_to_end()
     print('item3 step2 wiring OK')
