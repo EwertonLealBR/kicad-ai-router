@@ -59,8 +59,8 @@ code{background:#eef;padding:.1em .35em;border-radius:4px}
   <label style="display:inline"><input type="checkbox" id="rt_strip" style="width:auto"> Strip existing routing first</label><br>
   <label style="display:inline"><input type="checkbox" id="rt_det" style="width:auto"> Reproducible run (deterministic engine, bounded by the work budget)</label><br>
   <label style="display:inline"><input type="checkbox" id="rt_roo" style="width:auto" onchange="applyRooState()"> Finish this board (keep existing copper &mdash; never strips)</label><br>
-  <label style="display:inline"><input type="checkbox" id="rt_frw" style="width:auto"> Rip walls (experimental, opt-in) &mdash; with the engine finish ladder, free pins the best board walls in with its own routed copper; off by default</label><br>
-  <label style="display:inline"><input type="checkbox" id="rt_pn" style="width:auto"> Pair negotiation (experimental, opt-in) &mdash; a coupled pair with no coupled path may displace routed connections, kept only if every displaced connection routes again; off by default</label><br>
+  <label style="display:inline"><input type="checkbox" id="rt_frw" style="width:auto"> Rip walls (experimental, opt-in) &mdash; with the engine finish ladder, free pins the best board walls in with its own routed copper; off by default</label> <span id="rt_frw_note" style="display:none"><b>Needs engine phase-4-end or later</b> &mdash; the selected engine does not support this flag.</span><br>
+  <label style="display:inline"><input type="checkbox" id="rt_pn" style="width:auto"> Pair negotiation (experimental, opt-in) &mdash; a coupled pair with no coupled path may displace routed connections, kept only if every displaced connection routes again; off by default</label> <span id="rt_pn_note" style="display:none"><b>Needs engine phase-4-end or later</b> &mdash; the selected engine does not support this flag.</span><br>
   <button onclick="saveConfig()">Save settings</button><div class="msg" id="cfgmsg"></div>
   <h2>TraceMaker</h2>
   <div id="tm_list" class="msg">…</div>
@@ -105,6 +105,15 @@ async function loadAll(){
     document.getElementById('rt_roo').checked=!!c.routing.route_open_only;
     document.getElementById('rt_frw').checked=!!c.routing.finish_rip_walls;
     document.getElementById('rt_pn').checked=!!c.routing.pair_negotiate;
+    // Step 2 hold round: /health carries the selected engine's
+    // probed flag support; an unsupported flag's box is disabled
+    // with its note shown. No probe result (null) leaves both
+    // enabled -- the run-time gate in the pipeline decides.
+    const sup = h.engine_flag_support;
+    if (sup) {
+      if (!sup.finish_rip_walls) { document.getElementById('rt_frw').disabled = true; document.getElementById('rt_frw_note').style.display = 'inline'; }
+      if (!sup.pair_negotiate) { document.getElementById('rt_pn').disabled = true; document.getElementById('rt_pn_note').style.display = 'inline'; }
+    }
     applyRooState(); applyDetState();
     tmLoad(); stLoad(); jobsLoad();
   }catch(e){}

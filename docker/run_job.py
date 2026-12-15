@@ -285,7 +285,7 @@ def main():
             # dependent (#269) -- the job is labelled
             # non-deterministic even without a deadline.
             _dl = {'nondeterministic': True}
-        write_status(status='done', gate={k: gate.get(k) for k in ('unconnected_total', 'pour_items', 'split_nets', 'split_signal_nets', 'split_pour_nets', 'pour_nets', 'violations_total', 'copper_violations', 'vias', 'wirelength_mm', 'banned_layer_tracks', 'banned_layer_tracks_delta', 'tracks_by_layer')}, route=res.get('route'), **_dl)  # (#196): the gate record carries the #175 delta -- selftest_status gates on it
+        write_status(status='done', gate={k: gate.get(k) for k in ('unconnected_total', 'pour_items', 'split_nets', 'split_signal_nets', 'split_pour_nets', 'pour_nets', 'violations_total', 'copper_violations', 'vias', 'wirelength_mm', 'banned_layer_tracks', 'banned_layer_tracks_delta', 'tracks_by_layer')}, route=res.get('route'), engine_flags_ignored=res.get('engine_flags_ignored') or [], **_dl)  # (#196): the gate record carries the #175 delta -- selftest_status gates on it
     except Exception as e:
         import traceback; traceback.print_exc()
         _dl = {}

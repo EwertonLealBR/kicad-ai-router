@@ -312,6 +312,43 @@ def tm_versions():
 def tm_exe(version):
     return os.path.join(tm_root(), version, 'bin', 'tracemaker')
 
+_TM_FLAG_CACHE = {}  # exe path -> (mtime_ns, size, support dict | None)
+def tm_flag_support(cfg):
+    # Phase 1 item 3 Step 2 (hold round): does the SELECTED engine
+    # support the opt-in flags (--finish-rip-walls /
+    # --pair-negotiate)? Probed from the binary's own `route
+    # --help` -- both engine generations report version 0.12.1, so
+    # the version string cannot tell them apart, and the
+    # phase-2-end binary REJECTS an unknown flag with exit 2 (no
+    # board written). Mirrors ai_router.engine_run's
+    # engine_flag_support (the pipeline's run-time gate); this
+    # local copy exists because the server is stdlib-only, and it
+    # caches by (mtime, size) because /health is polled. Returns
+    # None when there is nothing to probe (no engine selected or
+    # installed) or the probe fails -- the UIs leave the
+    # checkboxes enabled then and the run-time gate decides.
+    sel = cfg.get('tracemaker', {}).get('selected_version', '')
+    if not sel: return None
+    exe = tm_exe(sel)
+    if not os.path.isfile(exe): return None
+    try:
+        st = os.stat(exe); key = (st.st_mtime_ns, st.st_size)
+    except OSError:
+        return None
+    hit = _TM_FLAG_CACHE.get(exe)
+    if hit and hit[0] == key[0] and hit[1] == key[1]: return hit[2]
+    support = None
+    try:
+        p = subprocess.run([exe, 'route', '--help'], capture_output=True, text=True, timeout=30)
+        out = (p.stdout or '') + (p.stderr or '')
+        if out:
+            support = {'finish_rip_walls': '--finish-rip-walls' in out,
+                       'pair_negotiate': '--pair-negotiate' in out}
+    except Exception:
+        support = None
+    _TM_FLAG_CACHE[exe] = (key[0], key[1], support)
+    return support
+
 def tm_smoke(exe):
     p = subprocess.run([exe, 'version'], capture_output=True, text=True, timeout=60)
     m = re.search(r'(\d+\.\d+\.\d+)', p.stdout + p.stderr)
@@ -1268,6 +1305,7 @@ class Handler(BaseHTTPRequestHandler):
                                  'tracemaker_selected': cfg.get('tracemaker', {}).get('selected_version', ''),
                                  'tracemaker_selected_sha256': tm_selected_sha256(cfg),
                                  'tracemaker_provenance': tm_provenance(cfg),
+                                 'engine_flag_support': tm_flag_support(cfg),  # Step 2 hold round: {finish_rip_walls, pair_negotiate} booleans for the selected engine, or None when unprobeable
                                  'queue_depth': _job_queue.qsize(),
                                  'jobs_running': sum(1 for r in _jobs_snapshot() if r.get('status') == 'running')})
                 return

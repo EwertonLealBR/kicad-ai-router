@@ -22,8 +22,11 @@
 Pure helpers for the engine's structured run surface: the route
 command-line tail (work budget, --deterministic, --route-open-only),
 the structured exit-code mapping, stopped_by wording and the
-why_open plain-language lines. No pcbnew, no I/O -- unit-testable
-anywhere.
+why_open plain-language lines. No pcbnew -- unit-testable
+anywhere. The one bounded exception to no-I/O is the engine
+capability probe below (Step 2 hold round): one `route --help`
+invocation per binary, cached, so the opt-in flags are only ever
+offered to an engine that actually has them.
 
 Verified against the binary built at fork tag phase-2-end (commit
 598c4e51c2938eaf784a433afc2451a432652399), 2026-11-25:
@@ -41,13 +44,78 @@ Verified against the binary built at fork tag phase-2-end (commit
   bound ever binds, the engine reports deterministic: false).
 """
 
+import hashlib, os, subprocess
+
 try:
     from . import oom_probe
 except Exception:
     import oom_probe
 
 
-def route_flags(cfg, work, time_s=3600, open_only=True, relax=False):
+# Phase 1 item 3 Step 2 (hold round): the opt-in flags exist only
+# on the phase-4-end engine generation. Both generations report
+# version 0.12.1, so the version string CANNOT tell them apart --
+# and the phase-2-end binary the shipped image installs REJECTS
+# an unknown flag outright (exit 2, 'The following argument was
+# not expected: --finish-rip-walls', no board written; measured
+# 2026-12-14 on the phase-2-end binary, sha256 58cbaa3e...).
+# Support is therefore probed from the binary itself: one
+# `route --help` run, searched for the flag strings, cached by
+# (absolute path, sha256 of the binary) -- a replaced binary at
+# the same path re-probes. The sha is memoised by (path, mtime,
+# size) so repeat calls do not re-hash a ~200 MB binary.
+_OPT_IN_FLAGS = (('finish_rip_walls', '--finish-rip-walls'),
+                 ('pair_negotiate', '--pair-negotiate'))
+_flag_probe_cache = {}   # (abspath, sha256) -> frozenset of supported flags, or None
+_flag_sha_memo = {}      # (abspath, mtime_ns, size) -> sha256 hexdigest
+
+
+def _binary_sha256(path):
+    st = os.stat(path)
+    key = (path, st.st_mtime_ns, st.st_size)
+    sha = _flag_sha_memo.get(key)
+    if sha is None:
+        h = hashlib.sha256()
+        with open(path, 'rb') as f:
+            for chunk in iter(lambda: f.read(1 << 20), b''):
+                h.update(chunk)
+        sha = h.hexdigest()
+        _flag_sha_memo[key] = sha
+    return sha
+
+
+def engine_flag_support(engine_path):
+    """The opt-in flags the engine at engine_path supports, as a
+    frozenset of '--flag' strings -- or None when support cannot
+    be determined (no path configured, the binary is missing, or
+    `route --help` produced nothing usable). None is NOT a "no":
+    callers treat only a definite empty/missing entry as
+    unsupported, so an unprobeable engine keeps the historical
+    behaviour and the run's own spawn errors stay the failure
+    surface. Never consults the version string."""
+    if not engine_path or not os.path.isfile(engine_path):
+        return None
+    path = os.path.abspath(engine_path)
+    try:
+        sha = _binary_sha256(path)
+    except OSError:
+        return None
+    key = (path, sha)
+    if key in _flag_probe_cache:
+        return _flag_probe_cache[key]
+    support = None
+    try:
+        p = subprocess.run([path, 'route', '--help'], capture_output=True, text=True, timeout=30)
+        out = (p.stdout or '') + (p.stderr or '')
+        if out:
+            support = frozenset(flag for _k, flag in _OPT_IN_FLAGS if flag in out)
+    except Exception:
+        support = None
+    _flag_probe_cache[key] = support
+    return support
+
+
+def route_flags(cfg, work, time_s=3600, open_only=True, relax=False, ignored_out=None):
     """The work/mode tail of an engine route command line.
 
     A default config reproduces the pre-Phase-2 command line
@@ -94,11 +162,21 @@ def route_flags(cfg, work, time_s=3600, open_only=True, relax=False):
     # Phase 1 item 3 Step 2: the two opt-in engine behaviours.
     # Off (the shipped default) the flags are absent from the
     # line entirely, so a default config's command line -- and
-    # the board it produces -- is unchanged.
-    if cfg.get('finish_rip_walls'):
-        flags.append('--finish-rip-walls')
-    if cfg.get('pair_negotiate'):
-        flags.append('--pair-negotiate')
+    # the board it produces -- is unchanged. On, a flag is
+    # appended only when the capability probe does not positively
+    # report the configured engine lacks it (engine_flag_support):
+    # the phase-2-end engine rejects both flags with exit 2, which
+    # would fail every leg of the run. An omitted flag is appended
+    # to ignored_out (when given) so the caller can log and record
+    # it; an unprobeable engine (support None) keeps the
+    # historical append, since nothing has been proven about it.
+    for _key, _flag in _OPT_IN_FLAGS:
+        if cfg.get(_key):
+            _sup = engine_flag_support(cfg.get('tracemaker_path'))
+            if _sup is None or _flag in _sup:
+                flags.append(_flag)
+            elif ignored_out is not None:
+                ignored_out.append(_flag)
     return flags
 
 
