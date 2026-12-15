@@ -1,13 +1,21 @@
-FROM ubuntu:24.04
-ENV DEBIAN_FRONTEND=noninteractive TZ=America/Toronto
-RUN apt-get update \
- && apt-get install -y --no-install-recommends software-properties-common ca-certificates tzdata \
- && add-apt-repository -y ppa:kicad/kicad-10.0-releases \
- && apt-get update \
- && apt-get install -y --no-install-recommends \
-      kicad=10.0.9~ubuntu24.04.1 kicad-footprints=10.0.9~ubuntu24.04.1 kicad-symbols=10.0.9~ubuntu24.04.1 \
-      python3 python3-numpy python3-scipy python3-pip curl unzip git fontconfig g++ \
- && rm -rf /var/lib/apt/lists/*
+# (#358): the KiCad layer (Ubuntu 24.04 + the KiCad 10.0 PPA +
+# the pinned KiCad packages + the apt/Python dependencies) is
+# our own published base image, docker/Dockerfile.kicad-base,
+# pinned here by digest -- CI and local builds of this image
+# never touch the PPA, so a PPA supersede can no longer break
+# the build the way it did on 2026-12-12 (#356). The ARG exists
+# so CI can substitute a locally built base until the first
+# publish lands (and for offline builds); the committed default
+# is the digest pin, and a deliberate KiCad bump moves it -- see
+# the README section on the KiCad base image.
+ARG KICAD_BASE_IMAGE=ghcr.io/kaushikray2/ai-router-kicad-base:10.0.9-1@sha256:2a4224d9745c2cad07b19738e35ca2c2af2ec68d3acf0c1e405908ae561acfc0
+FROM ${KICAD_BASE_IMAGE}
+# The full pinned base reference (tag + digest) is baked into
+# the image so every run record can name the exact KiCad base
+# it was judged under (#358); run_job.py records it as
+# kicad_base_image in the job status.
+ARG KICAD_BASE_IMAGE
+ENV AIR_KICAD_BASE_IMAGE=${KICAD_BASE_IMAGE}
 # v1.9.5 (Phase 1.2): portfolio engines. Freerouting 2.5.0 JVM
 # distribution (the native CLI build crashes on KiCad DSNs) and
 # KiCadRoutingTools at a pinned commit + its grid_router binary.

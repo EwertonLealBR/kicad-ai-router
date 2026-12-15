@@ -210,6 +210,64 @@ docker build -f Dockerfile -t ai-router-backend ..
 docker run -d -p 127.0.0.1:8731:8731 -v $PWD/data:/data ai-router-backend
 ```
 
+#### The KiCad base image
+
+The backend image does not install KiCad itself. It builds
+`FROM` a base image we publish -- Ubuntu 24.04 plus the pinned
+KiCad packages and the backend apt/Python dependencies
+(`docker/Dockerfile.kicad-base`) -- referenced in
+`docker/Dockerfile` by tag and digest:
+
+```
+ghcr.io/kaushikray2/ai-router-kicad-base:<kicad-version>-<n>@sha256:<digest>
+```
+
+Builds therefore never touch the KiCad PPA. That matters
+because the PPA keeps only the newest patch release: when
+10.0.9 superseded 10.0.8, the exact pin in the old build
+stopped installing and every CI image build failed (#356).
+A floating pin is not the answer either -- `kicad-cli` DRC is
+the gate, so the judge must never move silently. Every job
+run record (`status.json`) names the base it ran under as
+`kicad_base_image`, next to `kicad_cli`.
+
+The base image redistributes KiCad binaries (KiCad is
+GPL-3.0-or-later). The corresponding source is the KiCad
+source repository (https://gitlab.com/kicad/code/kicad) and
+the source packages of the KiCad 10.0 PPA the image
+installs from (`ppa:kicad/kicad-10.0-releases`,
+https://launchpad.net/~kicad/+archive/ubuntu/kicad-10.0-releases).
+The same note ships in the image at
+`/usr/share/doc/ai-router-kicad-base/KICAD-SOURCE.txt` and
+in the `ca.siliconbrane.kicad.source` image label.
+
+The base is published manually, never automatically: the
+"KiCad base image" workflow (`workflow_dispatch`) builds
+`docker/Dockerfile.kicad-base` and pushes the tag. Until the
+first publish lands (or for an offline build), build the base
+locally and substitute it -- CI does exactly this as a
+bootstrap:
+
+```bash
+docker build -f docker/Dockerfile.kicad-base -t ghcr.io/kaushikray2/ai-router-kicad-base:10.0.9-1 .
+docker build -f docker/Dockerfile --build-arg KICAD_BASE_IMAGE=ghcr.io/kaushikray2/ai-router-kicad-base:10.0.9-1 -t ai-router-backend .
+```
+
+**A deliberate KiCad bump** is its own PR, in this order:
+
+1. Update the KiCad pins in `docker/Dockerfile.kicad-base`
+   and the `<n>` in its tag (and in the default tag of the
+   publish workflow).
+2. Dispatch the "KiCad base image" workflow to publish the
+   new base; note the digest it reports.
+3. Move the digest pin in `docker/Dockerfile` to the
+   published digest.
+4. Repeat the #356 gate check under the new KiCad: the four
+   delivered boards (mapone, hbridge, co2mon, vumeter)
+   re-gated, plus one mapone AUTO run end to end. The gate
+   records must match the old KiCad exactly; if any count
+   moves, stop -- do not merge.
+
 On first startup the backend creates:
 
 - Configuration files

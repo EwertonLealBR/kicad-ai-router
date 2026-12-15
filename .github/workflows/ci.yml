@@ -3,6 +3,11 @@
 # runs the tests on every push, inside the backend image (Ubuntu
 # 24.04 + KiCad 10.0.9, which carries pcbnew/numpy/scipy), and
 # validates the PCM package + repository index on every build.
+# (#358): the image builds FROM our published KiCad base image
+# (docker/Dockerfile.kicad-base, digest-pinned in the Dockerfile),
+# so the build never touches the KiCad PPA; until the first
+# publish lands, the tests job builds that base locally as a
+# bootstrap (see the KiCad base image step below).
 name: CI
 
 on:
@@ -13,10 +18,30 @@ on:
 jobs:
   tests:
     runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: read
     steps:
       - uses: actions/checkout@v4
+      - name: KiCad base image (published pin, or a local build until the first publish)
+        run: |
+          echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin || true
+          PIN=$(sed -n "s/^ARG KICAD_BASE_IMAGE=//p" docker/Dockerfile | head -1)
+          if docker pull "$PIN"; then
+            echo "using the published KiCad base: $PIN"
+          else
+            echo "the pinned base is not published yet; building docker/Dockerfile.kicad-base locally (bootstrap)"
+            LOCAL_REF="${PIN%@*}"
+            docker build -f docker/Dockerfile.kicad-base -t "$LOCAL_REF" .
+            echo "AIR_BASE_OVERRIDE=$LOCAL_REF" >> "$GITHUB_ENV"
+          fi
       - name: Build the backend image
-        run: docker build -f docker/Dockerfile -t ai-router-backend .
+        run: |
+          if [ -n "$AIR_BASE_OVERRIDE" ]; then
+            docker build -f docker/Dockerfile --build-arg KICAD_BASE_IMAGE="$AIR_BASE_OVERRIDE" -t ai-router-backend .
+          else
+            docker build -f docker/Dockerfile -t ai-router-backend .
+          fi
       - name: Run pytest inside the image
         run: |
           docker run --rm -v "$PWD:/src" -w /src ai-router-backend bash -c \

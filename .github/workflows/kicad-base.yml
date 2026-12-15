@@ -1,0 +1,52 @@
+# (#358): publishes the KiCad base image (docker/Dockerfile.kicad-base)
+# to GHCR. Manually triggered ONLY -- never on push -- because a
+# KiCad bump is a deliberate, gated act: the backend image pins
+# this base by digest, and moving the pin repeats the #356 gate
+# check first (see the README section on the KiCad base image).
+# Tag scheme: <kicad-version>-<n> (e.g. 10.0.9-1); the guard step
+# refuses a tag whose version part does not match the KiCad pin
+# inside Dockerfile.kicad-base. Attestations are off so the
+# published reference is a bare image manifest, the same shape
+# the digest pin in docker/Dockerfile names.
+name: KiCad base image
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Base image tag: <kicad-version>-<n>"
+        required: true
+        default: "10.0.9-1"
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check the tag matches the pinned KiCad version
+        run: |
+          pin=$(grep -o "kicad=[0-9.]*" docker/Dockerfile.kicad-base | head -1 | cut -d= -f2)
+          case "${{ inputs.tag }}" in
+            "$pin"-*) echo "tag ${{ inputs.tag }} matches the KiCad pin $pin" ;;
+            *) echo "tag ${{ inputs.tag }} does not start with the pinned KiCad version $pin" >&2; exit 1 ;;
+          esac
+      - name: Log in to GHCR
+        run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+      - uses: docker/setup-buildx-action@v3
+      - name: Build and push the base image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: docker/Dockerfile.kicad-base
+          push: true
+          provenance: false
+          sbom: false
+          tags: ghcr.io/kaushikray2/ai-router-kicad-base:${{ inputs.tag }}
+      - name: Report the published digest
+        run: |
+          docker buildx imagetools inspect ghcr.io/kaushikray2/ai-router-kicad-base:${{ inputs.tag }}
+          echo "Move the digest pin in docker/Dockerfile to the Digest line above in the bump PR."

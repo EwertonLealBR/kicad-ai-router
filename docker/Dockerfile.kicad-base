@@ -1,0 +1,51 @@
+# KiCad base image (#358): Ubuntu 24.04 + the KiCad 10.0 PPA +
+# the pinned KiCad packages and the Python / apt dependencies
+# the backend image needs. This layer used to be the first RUN
+# of docker/Dockerfile; it lives in its own image now because
+# the KiCad PPA keeps only the newest patch release -- when
+# 10.0.9 superseded 10.0.8 on 2026-12-12, the exact apt pin in
+# the backend build stopped installing and every CI image
+# build failed before any test ran (#356). A floating pin is
+# not an option: kicad-cli DRC is the gate, so the judge must
+# not move silently.
+#
+# Published (manually, never on push) to:
+#   ghcr.io/kaushikray2/ai-router-kicad-base:<kicad-version>-<n>
+# by .github/workflows/kicad-base.yml (workflow_dispatch).
+# docker/Dockerfile builds FROM this image pinned by digest.
+#
+# A deliberate KiCad bump is its own PR: update the pins below,
+# bump <n> in the tag, dispatch the publish workflow, move the
+# digest pin in docker/Dockerfile to the published digest, and
+# repeat the #356 gate check (the four delivered boards
+# re-gated plus a mapone AUTO run) before merging. See the
+# README section "The KiCad base image" for the full procedure.
+FROM ubuntu:24.04
+LABEL org.opencontainers.image.title="ai-router-kicad-base" \
+      org.opencontainers.image.version="10.0.9-1" \
+      org.opencontainers.image.description="Ubuntu 24.04 + pinned KiCad 10.0.9 (kicad, kicad-footprints, kicad-symbols) and the AI Router backend apt/Python dependencies. The backend image builds FROM this base, pinned by digest (#358)." \
+      org.opencontainers.image.source="https://github.com/kaushikray2/kicad-ai-router" \
+      ca.siliconbrane.kicad.version="10.0.9" \
+      ca.siliconbrane.kicad.source="KiCad source: https://gitlab.com/kicad/code/kicad and the source packages of the KiCad 10.0 PPA (ppa:kicad/kicad-10.0-releases)"
+ENV DEBIAN_FRONTEND=noninteractive TZ=America/Toronto
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends software-properties-common ca-certificates tzdata \
+ && add-apt-repository -y ppa:kicad/kicad-10.0-releases \
+ && apt-get update \
+ && apt-get install -y --no-install-recommends \
+      kicad=10.0.9~ubuntu24.04.1 kicad-footprints=10.0.9~ubuntu24.04.1 kicad-symbols=10.0.9~ubuntu24.04.1 \
+      python3 python3-numpy python3-scipy python3-pip curl unzip git fontconfig g++ \
+ && rm -rf /var/lib/apt/lists/*
+# GPL-3.0 source note: this image redistributes KiCad binaries.
+# The corresponding source is named in the file below, in the
+# ca.siliconbrane.kicad.source label above, and in the README
+# section on the KiCad base image.
+RUN mkdir -p /usr/share/doc/ai-router-kicad-base \
+ && printf "%s\n" \
+      "This image redistributes KiCad 10.0.9 binaries (GPL-3.0-or-later)." \
+      "Corresponding source for KiCad:" \
+      "  - the KiCad source repository: https://gitlab.com/kicad/code/kicad" \
+      "  - the source packages of the KiCad 10.0 PPA this image installs" \
+      "    from (ppa:kicad/kicad-10.0-releases):" \
+      "    https://launchpad.net/~kicad/+archive/ubuntu/kicad-10.0-releases" \
+      > /usr/share/doc/ai-router-kicad-base/KICAD-SOURCE.txt

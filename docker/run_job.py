@@ -191,7 +191,7 @@ def main():
             raise RuntimeError('selected TraceMaker %r not installed' % tm_ver)
         kc = subprocess.run(['kicad-cli', '--version'], capture_output=True, text=True, timeout=30).stdout.strip()
         # pinning: the resolved absolute path + versions are fixed for this run
-        write_status(tracemaker_version=tm_ver, tracemaker_path=tm_exe, kicad_cli=kc)
+        write_status(tracemaker_version=tm_ver, tracemaker_path=tm_exe, kicad_cli=kc, kicad_base_image=os.environ.get("AIR_KICAD_BASE_IMAGE") or None)  # (#358): the pinned KiCad base (tag + digest) this image was built FROM, baked in by docker/Dockerfile; None outside the image
         cfg = build_cfg(rt, llm, tm_exe)
         sys.path.insert(0, find_plugin())
         sys.path.insert(0, os.path.join(find_plugin(), 'ai_router'))
