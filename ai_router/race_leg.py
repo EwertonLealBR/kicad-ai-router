@@ -93,6 +93,12 @@ def main():
         # sources back so the parent labels the run it delivers.
         oc['nondeterministic'] = True
         oc['nondet_sources'] = list(getattr(pipe, '_nondet_sources', []) or [])
+    if getattr(pipe, '_engine_flags_ignored', None):
+        # Step 2 hold round: a ticked opt-in flag this leg's
+        # engine does not support was omitted from its line;
+        # carry the list back so the parent records it on the
+        # run it delivers (see Pipeline._poll_leg).
+        oc['engine_flags_ignored'] = list(pipe._engine_flags_ignored)
     tmp = os.path.join(wd, 'leg-result.json.tmp')
     with open(tmp, 'w') as f:
         json.dump(oc, f, default=str)

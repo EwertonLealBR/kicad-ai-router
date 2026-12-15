@@ -555,6 +555,7 @@ class Pipeline:
         self.deadline_hit = False  # #61: set once the shared deadline stops work
         self.nondeterministic = False  # #302: set when a child wall-clock timeout (not the run deadline) made an outcome host-timing-dependent
         self._nondet_sources = []  # #317: the sources that set the flag, first-seen order (see _mark_nondeterministic)
+        self._engine_flags_ignored = []  # Phase 1 item 3 Step 2 (hold round): ticked opt-in flags the configured engine does not support, omitted from its command line (see _note_engine_flags_ignored)
         self.best_so_far_path = None  # #61: checkpoint output artifact (backend runs set this; None = hook off, e.g. local runs)
         self._best_state = {'key': None}  # #61: best run key checkpointed so far; run_auto shares this dict across its layer-law variant Pipelines
         src_copy = os.path.join(self.workdir, 'input.kicad_pcb')
@@ -707,6 +708,33 @@ class Pipeline:
         if callable(_log):
             _log('run labelled non-deterministic: %s (#317)' % source)
 
+    def _note_engine_flags_ignored(self, flags):
+        # Phase 1 item 3 Step 2 (hold round): route_flags omitted
+        # these ticked opt-in flags because the capability probe
+        # positively reports the configured engine lacks them (the
+        # phase-2-end engine rejects them with exit 2, which would
+        # fail every leg). Never fatal: each flag is logged once
+        # per run in plain words and recorded -- the cumulative
+        # list rides the run record as 'engine_flags_ignored' and
+        # a ledger entry of the same name. Shell-built Pipelines
+        # (race children, tests) may lack the ledger / log wiring;
+        # the accumulated list is the contract, the records are
+        # written when the wiring exists (the _mark_nondeterministic
+        # pattern). In a race the child's list rides its outcome
+        # back and the parent re-notes it here (_poll_leg).
+        acc = getattr(self, '_engine_flags_ignored', None)
+        if acc is None:
+            acc = self._engine_flags_ignored = []
+        for flag in flags or []:
+            if flag in acc:
+                continue
+            acc.append(flag)
+            _log = getattr(self, 'log', None)
+            if callable(_log):
+                _log('engine does not support %s; setting ignored' % flag)
+            if getattr(self, 'ledger', None) is not None and getattr(self, 'workdir', None):
+                self._record('engine_flags_ignored', {'engine_flags_ignored': list(acc), 'flag': flag})
+
     def _checkpoint(self, board, gate):
         # #61 checkpoint hook: whenever a gated board that IS the
         # run's current board beats the best-so-far run key, the
@@ -846,7 +874,9 @@ class Pipeline:
         # binds. No deadline: the historical line, byte-identical.
         _rem = self._deadline_remaining()
         _kw = {'time_s': max(1, min(3600, int(_rem)))} if _rem is not None else {}
-        cmdline += engine_run.route_flags(self.cfg, work or self.cfg.get('work', 40000000), **_kw)  # v1.12.2 (#170/#171)
+        _ign = []
+        cmdline += engine_run.route_flags(self.cfg, work or self.cfg.get('work', 40000000), ignored_out=_ign, **_kw)  # v1.12.2 (#170/#171)
+        self._note_engine_flags_ignored(_ign)
         _timeout = engine_run.scaled_timeout(3900, work or self.cfg.get('work', 40000000))  # v1.12.2 (#176): scales with the work budget
         if _rem is not None:
             _timeout = min(_timeout, max(_rem, 0.0) + 300)
@@ -955,6 +985,7 @@ class Pipeline:
         self.last_route['stopped_by'] = rj.get('stopped_by')
         self.last_route['route_open_only'] = bool(rj.get('route_open_only'))
         self.last_route['open_at_start'] = rj.get('open_at_start')
+        self.last_route['exit_reason'] = rj.get('exit_reason')  # Phase 1 item 3 Step 2: the engine's own reason the pass ended ('complete', 'open_connections', 'unconnected_after_refill', ...). The phase-4-end engine emits it; the phase-2-end engine does not -- None records absent, never an invented value
         if rj.get('stopped_by'):
             self.log('Pass %d: engine stopped: %s' % (self.pass_no, engine_run.stopped_by_text(rj.get('stopped_by'))))
         for _line in engine_run.why_open_lines(rj):
@@ -1119,6 +1150,7 @@ class Pipeline:
                 for _k in ('stopped_by', 'time_limited', 'rounds'):
                     if _rt.get(_k) is not None:
                         e[_k] = _rt[_k]
+                e['exit_reason'] = _rt.get('exit_reason')  # Phase 1 item 3 Step 2: every finished leg records the engine's exit_reason in the ledger (None = that engine emitted none) -- unlike the keys above it is recorded even when absent, so a missing reason is distinguishable from a leg that never ran
             elif oc['status'] == 'failed':
                 e['error'] = oc.get('error')
             elif oc['status'] == 'no_board':
@@ -1433,6 +1465,11 @@ class Pipeline:
                     # with the child's sources.
                     for _src in (oc.get('nondet_sources') or []):
                         self._mark_nondeterministic(_src)
+                if oc.get('engine_flags_ignored'):
+                    # Step 2 hold round: the leg child's engine
+                    # lacked a ticked opt-in flag; the omission
+                    # belongs to this run's record too.
+                    self._note_engine_flags_ignored(oc.get('engine_flags_ignored'))
                 return oc
             except Exception:
                 pass  # mid-replace; read again on the next poll
@@ -1495,7 +1532,9 @@ class Pipeline:
         if _cost: cmdline += ['--layer-cost', _cost]
         _rem = self._deadline_remaining()  # #61: same treatment as tool_route -- the leg's --time becomes the time left
         _ts = max(1, min(1800, int(_rem))) if _rem is not None else 1800
-        cmdline += engine_run.route_flags(self.cfg, self.cfg.get('work', 40000000), _ts, relax=(eng == 'tm_relax'))  # v1.12.2 (#170/#171); relax: #184 (deterministic round budget)
+        _ign = []
+        cmdline += engine_run.route_flags(self.cfg, self.cfg.get('work', 40000000), _ts, relax=(eng == 'tm_relax'), ignored_out=_ign)  # v1.12.2 (#170/#171); relax: #184 (deterministic round budget)
+        self._note_engine_flags_ignored(_ign)
         _vtimeout = engine_run.scaled_timeout(2400, self.cfg.get('work', 40000000))  # v1.12.2 (#176)
         if _rem is not None:
             _vtimeout = min(_vtimeout, max(_rem, 0.0) + 300)
@@ -1558,7 +1597,8 @@ class Pipeline:
                 'stopped_by': _rj.get('stopped_by'),
                 'time_limited': _rj.get('time_limited'),
                 'route_open_only': bool(_rj.get('route_open_only')),
-                'open_at_start': _rj.get('open_at_start')}
+                'open_at_start': _rj.get('open_at_start'),
+                'exit_reason': _rj.get('exit_reason')}  # Phase 1 item 3 Step 2: as in tool_route -- None records absent
         if eng == 'tm_relax':
             # #52: record the round budget this leg ran under;
             # seconds + time_limited ride alongside, so the
@@ -2114,7 +2154,9 @@ class Pipeline:
         if banned: cmdline += ['--no-tracks-on', ','.join(banned)]
         _cost = self._layer_cost_spec(self.current)  # v1.11 (#73)
         if _cost: cmdline += ['--layer-cost', _cost]
-        cmdline += engine_run.route_flags(self.cfg, self.cfg.get('work', 40000000), 1800, open_only=False)  # v1.12.2 (#170/#171): --route-open-only does not apply to a --reroute call
+        _ign = []
+        cmdline += engine_run.route_flags(self.cfg, self.cfg.get('work', 40000000), 1800, open_only=False, ignored_out=_ign)  # v1.12.2 (#170/#171): --route-open-only does not apply to a --reroute call
+        self._note_engine_flags_ignored(_ign)
         log_path = os.path.join(self.workdir, 'tm-rw-%d.log' % self._oseq)
         _oom_base = oom_probe.oom_kill_count()  # (#311): baseline for engine_error SIGKILL wording below
         _rc = None
@@ -2148,7 +2190,7 @@ class Pipeline:
             try: _tail = open(log_path).read().strip().splitlines()[-1][:200]
             except Exception: pass
             self.log('reroute_window %s: %s: %s (see %s)' % (net, _err, _tail, log_path))
-            self._record('reroute_window', {'net': net, 'status': 'engine_failed', 'detail': _err})
+            self._record('reroute_window', {'net': net, 'status': 'engine_failed', 'detail': _err, 'exit_reason': _rwj.get('exit_reason')})  # Phase 1 item 3 Step 2: the reroute leg's exit_reason rides its records too
             return {'status': 'engine_failed', 'net': net}
         try: self._worker('refill', '--board', outp, '--out', outp)
         except Exception: pass
@@ -2178,7 +2220,7 @@ class Pipeline:
         else:
             self.last_gate = before
             st = 'reverted'
-        self._record('reroute_window', {'net': net, 'status': st, 'key_before': kb, 'key_after': ka, 'window': res.get('window'), 'accept': str(self.cfg.get('reroute_accept', _CFG_DEFAULTS.get('reroute_accept', 'connectivity')))})
+        self._record('reroute_window', {'net': net, 'status': st, 'key_before': kb, 'key_after': ka, 'window': res.get('window'), 'exit_reason': _rwj.get('exit_reason'), 'accept': str(self.cfg.get('reroute_accept', _CFG_DEFAULTS.get('reroute_accept', 'connectivity')))})
         self.log('reroute_window %s: %s (key %s -> %s)' % (net, st, kb, ka))
         return {'status': st, 'net': net, 'gate': after}
 

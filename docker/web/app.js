@@ -61,7 +61,7 @@ document.addEventListener('alpine:init', () => {
     pwForm: {current: '', next: ''}, pwError: '',
     form: {endpoint: '', model: '', apiKey: '', clearKey: false, keySet: false,
            mode: 'auto', maxPasses: 4, work: 40000000, ban: '', cost: '',
-           strip: false, det: false, roo: false},
+           strip: false, det: false, roo: false, frw: false, pn: false},
     advKeys: ADV_KEYS, advForm: {}, advLoaded: {}, saveMsg: '', saveOk: true,
     tm: {installed: [], pinned_sha256: '', url: ''}, tmMsg: '', tmOk: true,
     selftest: [], stMsg: '', stOk: true,
@@ -211,6 +211,10 @@ document.addEventListener('alpine:init', () => {
       try { const r = await this.api('/api/system', {quiet: true}); if (r.ok) this.sysinfo = await r.json(); } catch (e) {}
     },
     diskPct() { return this.sysinfo.disk_total ? Math.round(100 * this.sysinfo.disk_used / this.sysinfo.disk_total) : 0; },
+    flagOff(key) {  // Step 2 hold round: /health carries the selected engine's probed opt-in flag support; false = the engine lacks the flag (its box disables). No probe result (null) leaves the box enabled -- the pipeline's run-time gate decides.
+      const s = this.health && this.health.engine_flag_support;
+      return !!(s && s[key] === false);
+    },
     pinBadge() {
       const pin = this.tm.pinned_sha256, sel = this.health.tracemaker_selected_sha256;
       if (!pin) return {text: 'no pin', cls: 'text-bg-secondary'};
@@ -236,6 +240,8 @@ document.addEventListener('alpine:init', () => {
       this.form.strip = !!rt.strip_existing;
       this.form.det = !!rt.deterministic;
       this.form.roo = !!rt.route_open_only;
+      this.form.frw = !!rt.finish_rip_walls;
+      this.form.pn = !!rt.pair_negotiate;
       this.advLoaded = {}; this.advForm = {};
       for (const k of this.advKeys) {
         const v = rt[k.key];
@@ -264,7 +270,9 @@ document.addEventListener('alpine:init', () => {
           layer_cost: this.form.cost,
           strip_existing: this.form.strip,
           deterministic: this.form.det,
-          route_open_only: this.form.roo
+          route_open_only: this.form.roo,
+          finish_rip_walls: this.form.frw,
+          pair_negotiate: this.form.pn
         };
         const skipped = [];
         for (const k of this.advKeys) {

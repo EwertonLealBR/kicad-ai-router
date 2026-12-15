@@ -10,6 +10,25 @@ open-schematics) are named as published by their authors.
 
 Entries below are in a single descending order, newest first (the pre-version dated records from 2026-11-21 close the file).  The README-style sections that used to sit here (Install / Use / Modes / Honest limits) moved to the README appendix on 2026-11-25 (#149 D10).
 
+## Unreleased -- Phase 1 item 3 Step 2 wiring (2026-12-14)
+
+- exit_reason: the engine's route.json exit_reason is now read into
+  the run record and the ledger for every engine pass, portfolio
+  variant and race leg (and the reroute-window records). A leg whose
+  engine emits none records it as absent (None) -- the phase-4-end
+  engine emits it ('complete', 'open_connections',
+  'unconnected_after_refill'); the phase-2-end engine does not emit
+  the key.
+- Two opt-in engine settings, both off by default everywhere
+  (plugin defaults and the backend's shipped default config):
+  finish_rip_walls -> --finish-rip-walls and pair_negotiate ->
+  --pair-negotiate, passed to the engine only when on, and shown in
+  the plugin dialog and both backend config UIs with experimental /
+  opt-in help text. With both off, the engine command line is
+  unchanged and the mapone / hbridge / co2mon AUTO deliveries are
+  byte-identical to the Step 1 arm-B (phase-4-end) deliveries under
+  KiCad 10.0.9. Record: agent-runs/phase1-item3/RESULTS-ITEM3-STEP2.md.
+
 ## Unreleased -- KiCad 10.0.9 pin (2026-12-14)
 
 - docker/Dockerfile: the KiCad pin moves from 10.0.8~ubuntu24.04.1 to

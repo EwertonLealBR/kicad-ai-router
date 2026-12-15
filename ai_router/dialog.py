@@ -42,6 +42,7 @@ try:
     from . import naming
     from . import ui_model
     from . import board_facts
+    from . import engine_run
 except ImportError:
     import config as cfgmod
     from pipeline import Pipeline
@@ -50,6 +51,7 @@ except ImportError:
     import naming
     import ui_model
     import board_facts
+    import engine_run
 
 class Cancelled(Exception):
     pass
@@ -321,8 +323,18 @@ class RouterDialog(wx.Dialog):
         self.det_ctrl.SetToolTip(self._det_tip)
         self.det_ctrl.Bind(wx.EVT_CHECKBOX, self._on_settings_changed)
         box.Add(self.det_ctrl, 0, wx.LEFT | wx.BOTTOM, 4)
+        self.rip_walls_ctrl = wx.CheckBox(panel, label='Rip walls (experimental, opt-in) — let the engine free pins its own copper walls in')
+        self.rip_walls_ctrl.SetToolTip('Engine --finish-rip-walls: with the engine finish ladder, after the rungs, pins the best board walls in with its own routed copper are freed by ripping the wall the proof names; the opened connections are routed again and a round is kept only when open + walled improves. Experimental and unmeasured in the shipped benchmarks — off by default.')
+        self.rip_walls_ctrl.Bind(wx.EVT_CHECKBOX, self._on_settings_changed)
+        box.Add(self.rip_walls_ctrl, 0, wx.LEFT | wx.TOP, 4)
+        self.pair_neg_ctrl = wx.CheckBox(panel, label='Pair negotiation (experimental, opt-in) — coupled pairs may displace routed connections')
+        self.pair_neg_ctrl.SetToolTip('Engine --pair-negotiate: when a coupled pair finds no coupled path, it tries once more letting the pair displace routed connections, kept only if every displaced connection routes again. Experimental and unmeasured in the shipped benchmarks — off by default.')
+        self.pair_neg_ctrl.Bind(wx.EVT_CHECKBOX, self._on_settings_changed)
+        box.Add(self.pair_neg_ctrl, 0, wx.LEFT | wx.BOTTOM, 4)
+        self.flag_note = wx.StaticText(panel, label='')
+        box.Add(self.flag_note, 0, wx.LEFT | wx.BOTTOM, 4)
         self._config_controls += [self.mode_auto_rb, self.mode_llm_rb, self.passes_ctrl, self.strip_ctrl,
-                                  self.finish_ctrl, self.det_ctrl]
+                                  self.finish_ctrl, self.det_ctrl, self.rip_walls_ctrl, self.pair_neg_ctrl]
         return box
 
     # ---------------------------------------------------------- Layers group
@@ -520,6 +532,8 @@ class RouterDialog(wx.Dialog):
         self.strip_ctrl.SetValue(bool(cfg.get('strip_existing', True)))
         self.finish_ctrl.SetValue(bool(cfg.get('route_open_only', False)))
         self.det_ctrl.SetValue(bool(cfg.get('deterministic', False)))
+        self.rip_walls_ctrl.SetValue(bool(cfg.get('finish_rip_walls', False)))
+        self.pair_neg_ctrl.SetValue(bool(cfg.get('pair_negotiate', False)))
         self._apply_finish_state()
         self._apply_det_state()
         if cfg.get('use_backend'):
@@ -743,6 +757,7 @@ class RouterDialog(wx.Dialog):
             c.Enable(backend)
         for c in (self.endpoint_ctrl, self.model_ctrl, self.key_ctrl, self.tm_ctrl, self.tm_browse_btn):
             c.Enable(not backend)
+        self._refresh_flag_support()
         self._refresh_remove_btn()
         self._on_settings_changed()
 
@@ -884,6 +899,33 @@ class RouterDialog(wx.Dialog):
     def _refresh_tm_note(self):
         p = self.tm_ctrl.GetValue().strip()
         self.tm_note.SetLabel('' if (p and os.path.exists(p)) else 'Not found — local runs will fail until this path exists.')
+        self._refresh_flag_support()
+
+    def _refresh_flag_support(self):
+        # Phase 1 item 3 Step 2 (hold round): running locally, the
+        # two opt-in flags belong to the configured engine -- probe
+        # it (engine_run.engine_flag_support; both generations
+        # report 0.12.1, so the version string cannot tell them
+        # apart, and the phase-2-end engine rejects an unknown
+        # flag with exit 2). An engine that lacks a flag disables
+        # its box, with the reason in flag_note. An unprobeable
+        # engine (path missing, --help unusable) leaves both boxes
+        # enabled -- the run-time gate in route_flags is the
+        # backstop. In backend mode the local engine is not what
+        # runs, so nothing is disabled here; the backend's own
+        # config surfaces and gate handle it.
+        if not hasattr(self, 'rip_walls_ctrl') or not hasattr(self, 'flag_note'):
+            return
+        sup = None
+        if not self.run_backend_rb.GetValue():
+            sup = engine_run.engine_flag_support(self.tm_ctrl.GetValue().strip())
+        off = []
+        for flag, ctrl in (('--finish-rip-walls', self.rip_walls_ctrl), ('--pair-negotiate', self.pair_neg_ctrl)):
+            bad = sup is not None and flag not in sup
+            ctrl.Enable(not bad)
+            if bad:
+                off.append(flag)
+        self.flag_note.SetLabel('Needs engine phase-4-end or later — the configured engine does not support %s.' % (' or '.join(off)) if off else '')
 
     def on_tm_browse(self, _evt):
         dlg = wx.FileDialog(self, 'Choose the TraceMaker binary', style=wx.FD_OPEN | wx.FD_FILE_MUST_EXIST)
@@ -987,6 +1029,8 @@ class RouterDialog(wx.Dialog):
         cfg['strip_existing'] = self.strip_ctrl.GetValue()
         cfg['route_open_only'] = self.finish_ctrl.GetValue()
         cfg['deterministic'] = self.det_ctrl.GetValue()
+        cfg['finish_rip_walls'] = self.rip_walls_ctrl.GetValue()
+        cfg['pair_negotiate'] = self.pair_neg_ctrl.GetValue()
         cfg['use_backend'] = self.run_backend_rb.GetValue()
         cfg['backend_url'] = self.backend_url_ctrl.GetValue().strip()
         cfg['backend_token'] = self.backend_tok_ctrl.GetValue()
