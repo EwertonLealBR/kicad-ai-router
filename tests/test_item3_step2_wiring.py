@@ -385,14 +385,21 @@ def _recorded(rec):
 
 
 def test_route_flags_gate_on_probe():
+    # (#361): the two stubs are built one half at a time, NOT both
+    # up front. On Windows every stub is sys.executable, so both
+    # share one probe-cache key; building tm_yes up front meant
+    # the no-flags probe filled the cache and the has-flags half
+    # read the stale answer. _gate_engine clears the caches at
+    # build time, so building the second stub after the first
+    # half has run separates the halves on every platform.
     tm_no, _r1, d_no = _gate_engine('usage: tracemaker route [options]\n')
-    tm_yes, _r2, d_yes = _gate_engine('usage: tracemaker route [options]\n  --finish-rip-walls  rip walls\n  --pair-negotiate  pair negotiation\n')
     with _stub_cwd(d_no):
         ig = []
         flags = er.route_flags({'tracemaker_path': tm_no, 'finish_rip_walls': True, 'pair_negotiate': True}, 40000000, ignored_out=ig)
         assert '--finish-rip-walls' not in flags and '--pair-negotiate' not in flags, flags
         assert ig == ['--finish-rip-walls', '--pair-negotiate'], ig
         assert er.engine_flag_support(tm_no) == frozenset()
+    tm_yes, _r2, d_yes = _gate_engine('usage: tracemaker route [options]\n  --finish-rip-walls  rip walls\n  --pair-negotiate  pair negotiation\n')
     with _stub_cwd(d_yes):
         ig = []
         flags = er.route_flags({'tracemaker_path': tm_yes, 'finish_rip_walls': True, 'pair_negotiate': True}, 40000000, ignored_out=ig)

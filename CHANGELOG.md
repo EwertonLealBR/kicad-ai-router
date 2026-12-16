@@ -10,6 +10,31 @@ open-schematics) are named as published by their authors.
 
 Entries below are in a single descending order, newest first (the pre-version dated records from 2026-11-21 close the file).  The README-style sections that used to sit here (Install / Use / Modes / Honest limits) moved to the README appendix on 2026-11-25 (#149 D10).
 
+## Unreleased -- KiCad base image (2026-12-14)
+
+- docker/Dockerfile.kicad-base (new): the KiCad layer of the
+  backend image (Ubuntu 24.04, the KiCad 10.0 PPA, the pinned
+  10.0.9 packages, the backend apt/Python dependencies) is
+  now its own image, published to GHCR as
+  ghcr.io/kaushikray2/ai-router-kicad-base:<kicad-version>-<n>
+  by a manually triggered workflow
+  (.github/workflows/kicad-base.yml, workflow_dispatch only).
+  docker/Dockerfile builds FROM it, pinned by digest, so CI
+  and local builds never touch the PPA and a PPA supersede
+  can no longer break the build (#356). A deliberate KiCad
+  bump is its own PR: rebuild the base, move the digest,
+  repeat the #356 gate check (see the README section on the
+  KiCad base image). Every job run record now carries
+  kicad_base_image (the full tag + digest reference) next to
+  kicad_cli.
+- tests/test_item3_step2_wiring.py (#361): the two fake
+  engines in test_route_flags_gate_on_probe are built one
+  half at a time; building both up front shared one
+  probe-cache key on Windows (both stubs are sys.executable
+  there) and the second half read the stale probe answer.
+  Assertions unchanged; verified on Linux CI only (no native
+  Windows run claimed).
+
 ## Unreleased -- Phase 1 item 3 Step 2 wiring (2026-12-14)
 
 - exit_reason: the engine's route.json exit_reason is now read into
