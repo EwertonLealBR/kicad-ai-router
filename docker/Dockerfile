@@ -8,7 +8,7 @@
 # publish lands (and for offline builds); the committed default
 # is the digest pin, and a deliberate KiCad bump moves it -- see
 # the README section on the KiCad base image.
-ARG KICAD_BASE_IMAGE=ghcr.io/kaushikray2/ai-router-kicad-base:10.0.9-1@sha256:2a4224d9745c2cad07b19738e35ca2c2af2ec68d3acf0c1e405908ae561acfc0
+ARG KICAD_BASE_IMAGE=ghcr.io/kaushikray2/ai-router-kicad-base:10.0.9-1@sha256:b4787f99c623c3240bc7a328bf16241e7b6ba74255c6bebcc8bc5f810e62086d
 FROM ${KICAD_BASE_IMAGE}
 # The full pinned base reference (tag + digest) is baked into
 # the image so every run record can name the exact KiCad base
