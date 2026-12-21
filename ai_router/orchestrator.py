@@ -299,6 +299,8 @@ def run_llm(cfg, pipe, log):
         for call in resp['tool_calls']:
             calls_made += 1
             name, args = call['name'], call['args']
+            if call.get('invalid_args'):
+                log('Tool %s: non-object arguments, using {}' % name)
             log('Tool: %s %s' % (name, json.dumps(args)[:160]))
             if name == 'done':
                 log('LLM done: ' + str(args.get('note', ''))[:300])
@@ -315,7 +317,11 @@ def run_llm(cfg, pipe, log):
                 except Exception as e:
                     payload = json.dumps({'error': str(e)[:400]})
                 guard.record(name, args, payload)
-            messages.append({'role': 'tool', 'tool_call_id': call['id'] or 'x', 'content': payload})
+            # Only a native assistant tool_calls entry can have a tool reply.
+            if call.get('from_text'):
+                messages.append({'role': 'user', 'content': 'Tool %s result: %s' % (name, payload)})
+            else:
+                messages.append({'role': 'tool', 'tool_call_id': call['id'] or 'x', 'content': payload})
         if finished: break
     if getattr(pipe, 'deadline_hit', False):
         pipe._record('deadline', {'epoch': pipe._deadline_epoch(), 'hit': True})  # #61

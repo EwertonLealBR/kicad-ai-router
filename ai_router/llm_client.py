@@ -28,6 +28,16 @@ import json, re, urllib.request, urllib.error
 class LLMError(Exception):
     pass
 
+
+def _tool_call(call_id, name, args):
+    # RepeatGuard and the done handler expect an object before dispatch.
+    call = {'id': call_id, 'name': name, 'args': args}
+    if not isinstance(args, dict):
+        call['args'] = {}
+        call['invalid_args'] = True
+    return call
+
+
 class LLMClient:
     def __init__(self, endpoint, model, api_key='', timeout_s=600):
         self.endpoint = endpoint.rstrip('/')
@@ -61,13 +71,13 @@ class LLMClient:
         calls = []
         for tc in (msg.get('tool_calls') or []):
             fn = tc.get('function') or {}
-            args = fn.get('arguments') or '{}'
+            args = fn.get('arguments', {})
             if isinstance(args, str):
                 try:
                     args = json.loads(args)
                 except Exception:
-                    args = {}
-            calls.append({'id': tc.get('id', ''), 'name': fn.get('name', ''), 'args': args})
+                    args = None
+            calls.append(_tool_call(tc.get('id', ''), fn.get('name', ''), args))
         content = msg.get('content') or ''
         if not calls and content:
             # JSON-action fallback: find {"tool": ..., "args"/"arguments": ...}
@@ -76,8 +86,12 @@ class LLMClient:
                 try:
                     obj = json.loads(m.group(0))
                     if isinstance(obj, dict) and 'tool' in obj:
-                        calls.append({'id': 'fallback', 'name': obj['tool'],
-                                      'args': obj.get('args') or obj.get('arguments') or {}})
+                        args = obj.get('args', {})
+                        if not args and 'arguments' in obj:
+                            args = obj['arguments']
+                        call = _tool_call('fallback', obj['tool'], args)
+                        call['from_text'] = True
+                        calls.append(call)
                 except Exception:
                     pass
         return {'content': content, 'tool_calls': calls, 'raw': msg}
